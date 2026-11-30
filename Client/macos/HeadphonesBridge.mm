@@ -49,6 +49,10 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name);
     std::atomic_uint64_t _sessionGeneration;
     // Only touched inside blocks on _cmdQueue, which is serial.
     unsigned _dynamicTick;
+    // A failed initial handshake defers the full refresh until a dynamic poll reconnects it.
+    // Both fields are confined to _cmdQueue.
+    void (^_deferredStatusCompletion)(BOOL);
+    uint64_t _deferredStatusGeneration;
     // All device I/O runs on this serial queue. Bluetooth commands are stateful, and serializing reads with
     // writes also prevents a slow capability probe from racing a user action or dynamic refresh.
     dispatch_queue_t _cmdQueue;
@@ -340,6 +344,11 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
 
 - (void)disconnect {
     ++_sessionGeneration;
+    dispatch_async(_cmdQueue, ^{
+        if (self->_deferredStatusGeneration != self->_sessionGeneration.load()) {
+            self->_deferredStatusCompletion = nil;
+        }
+    });
     if (_bt) _bt->disconnect();
     _hp.reset();
     _deviceName = nil;
@@ -364,8 +373,12 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
         if (!current()) return;
         if (!self->_initialized.load()) {
             NSLog(@"SonyBridge: initialization failed; will retry on the next refresh");
+            self->_deferredStatusGeneration = generation;
+            self->_deferredStatusCompletion = [completion copy];
             return;
         }
+        // An explicit full refresh may have succeeded before the dynamic retry.
+        self->_deferredStatusCompletion = nil;
         BOOL ambientRead = NO;
         try { ambientRead = hp->requestAmbientState(); }
         catch (std::exception &exc) { os_log_error(OS_LOG_DEFAULT, "SonyBridge: ambient read failed: %{public}s", exc.what()); }
@@ -494,6 +507,15 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
         if (self->_sessionGeneration.load() != generation || !self->_initialized.load()) {
             dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
             return;
+        }
+        if (self->_deferredStatusCompletion && self->_deferredStatusGeneration == generation) {
+            void (^deferredCompletion)(BOOL) = self->_deferredStatusCompletion;
+            self->_deferredStatusCompletion = nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->_sessionGeneration.load() == generation) {
+                    [self refreshStatusWithCompletion:deferredCompletion];
+                }
+            });
         }
         // The headphone's physical button only changes ambient/NC, so that's all we poll (keeps traffic low).
         // requestAmbientState() is protocol-aware (v2 uses 66 17, v1 uses 66 02), so this is safe on both.
