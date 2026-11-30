@@ -416,6 +416,7 @@ final class HeadphonesModel: ObservableObject {
                     return
                 }
             }
+            self.assignIfChanged(\.focusOnVoiceAvailable, self.bridge.focusOnVoiceAvailable)
             if !ok {
                 self.mode = self.confirmedMode
                 if let error = error { self.errorMessage = error }
@@ -442,6 +443,7 @@ final class HeadphonesModel: ObservableObject {
         let level = bridge.ambientLevel
         if level > 0 { assignIfChanged(\.ambientLevel, level) }
         assignIfChanged(\.focusOnVoice, bridge.focusOnVoice)
+        assignIfChanged(\.focusOnVoiceAvailable, bridge.focusOnVoiceAvailable)
     }
 }
 
