@@ -92,7 +92,7 @@ typedef NS_ENUM(NSInteger, SHCAmbientMode) {
        completion:(void (^)(BOOL ok, NSString * _Nullable error))completion;
 
 // Runs the init handshake (once) then reads battery + equalizer on a background thread; completion on main.
-- (void)refreshStatusWithCompletion:(void (^)(void))completion;
+- (void)refreshStatusWithCompletion:(void (^)(BOOL ambientRead))completion;
 
 // Pushes an equalizer preset (raw EQ_PRESET byte) to the device; completion on main.
 - (void)setEqualizerPreset:(NSInteger)preset completion:(void (^)(BOOL ok, NSString * _Nullable error))completion;
@@ -113,7 +113,7 @@ typedef NS_ENUM(NSInteger, SHCAmbientMode) {
 
 // Re-reads the fast-changing state (ambient/NC, level, EQ, DSEE) so changes made with the headphone's
 // own button show up in the app. Called on a timer while connected.
-- (void)refreshDynamicWithCompletion:(void (^)(void))completion;
+- (void)refreshDynamicWithCompletion:(void (^)(BOOL ambientRead))completion;
 
 // Re-reads the paired-device list, pinned state and multipoint switch (GETs only); completion on main.
 - (void)refreshMultipointWithCompletion:(void (^)(void))completion;

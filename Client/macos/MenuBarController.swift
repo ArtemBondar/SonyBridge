@@ -7,9 +7,7 @@ import AppKit
 import Combine
 import SwiftUI
 
-// Installed once from AppDelegate; reads and drives the same HeadphonesModel as the window. The icon shows the
-// playback device next to the headphones (phone, computer, or its multipoint slot number), and the headphones
-// fill in while playback is fixed to this Mac.
+// Installed once from AppDelegate; shares the model with the window.
 @objc final class MenuBarController: NSObject, NSMenuDelegate {
     private static var instance: MenuBarController?
 
@@ -81,52 +79,17 @@ import SwiftUI
         }
     }
 
-    // Phone if the name says so, computer for this Mac (or another Mac), otherwise the slot number.
-    private func playbackSymbol(for device: PairedDeviceInfo) -> String {
-        let name = device.name.lowercased()
-        if name.contains("phone") { return "iphone" }
-        if device.isThisMac || name.contains("mac") { return "laptopcomputer" }
-        return "\(device.slot).circle"
-    }
-
     private func updateIcon() {
-        let base = model.playbackPinnedToThisMac ? "headphones.circle.fill" : "headphones"
-        let device = model.playbackDevice
-        statusItem.button?.image = Self.icon(base: base, accessory: device.map(playbackSymbol(for:)))
-        statusItem.button?.appearsDisabled = !model.connected
-        if let device = device {
-            let name = device.name.isEmpty ? device.address : device.name
-            statusItem.button?.toolTip = "Playing on \(name)" + (model.playbackPinned ? " (fixed)" : "")
-        } else {
-            statusItem.button?.toolTip = model.connected ? model.deviceName : "SonyBridge"
-        }
-    }
-
-    // Draws the headphones symbol with an optional second symbol beside it, as one template image.
-    private static func icon(base: String, accessory: String?) -> NSImage? {
-        let baseConfig = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
-        let accessoryConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
-        guard let baseImage = NSImage(systemSymbolName: base, accessibilityDescription: "SonyBridge")?
-            .withSymbolConfiguration(baseConfig) else { return nil }
-        guard let accessory = accessory,
-              let accessoryImage = NSImage(systemSymbolName: accessory, accessibilityDescription: nil)?
-                .withSymbolConfiguration(accessoryConfig) else {
-            baseImage.isTemplate = true
-            return baseImage
-        }
-        let spacing: CGFloat = 2
-        let size = NSSize(width: baseImage.size.width + spacing + accessoryImage.size.width,
-                          height: max(baseImage.size.height, accessoryImage.size.height))
-        let image = NSImage(size: size, flipped: false) { _ in
-            baseImage.draw(in: NSRect(x: 0, y: (size.height - baseImage.size.height) / 2,
-                                      width: baseImage.size.width, height: baseImage.size.height))
-            accessoryImage.draw(in: NSRect(x: baseImage.size.width + spacing, y: (size.height - accessoryImage.size.height) / 2,
-                                           width: accessoryImage.size.width, height: accessoryImage.size.height))
-            return true
-        }
-        image.isTemplate = true
-        image.accessibilityDescription = "SonyBridge"
-        return image
+        let levels = [model.batteryLeft, model.batteryRight].filter { $0 >= 0 }
+        let battery = model.hasDualBattery ? levels.min() : (model.batteryLevel >= 0 ? model.batteryLevel : nil)
+        let text = model.connected ? battery.map { "\($0)%" } ?? "–%" : ""
+        let button = statusItem.button
+        button?.image = NSImage(systemSymbolName: "headphones", accessibilityDescription: "Headphones")
+        button?.image?.isTemplate = true
+        button?.imagePosition = .imageLeft
+        button?.title = text
+        button?.appearsDisabled = !model.connected
+        button?.toolTip = model.connected ? "\(model.deviceName) · Battery \(text)" : "SonyBridge · No headphones connected"
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {

@@ -88,7 +88,7 @@ public:
 
 	// Reads the device's current ambient/NC state into the *current* properties (for live polling so
 	// changes made with the headphone's own button are reflected in the app).
-	void requestAmbientState();
+	bool requestAmbientState();
 
 	// Optional features. probeCapabilities() sends each GET on connect; a feature is "supported" only if
 	// the device answers (otherwise we must never send its SET - see the WH-1000XM4 power-off incident).

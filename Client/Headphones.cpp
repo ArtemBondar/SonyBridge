@@ -456,7 +456,7 @@ void Headphones::setDsee(bool enabled)
 	this->_dsee = enabled;
 }
 
-void Headphones::requestAmbientState()
+bool Headphones::requestAmbientState()
 {
 	// The NCASM inquired-type differs by protocol generation (v2=0x17, v1=0x02), and so does the reply
 	// layout. Sending the wrong one is what left v1 devices (WH-1000XM4) without valid handshake traffic.
@@ -489,6 +489,7 @@ void Headphones::requestAmbientState()
 				this->_ambientSoundControl.current = this->_ambientSoundControl.desired = on;
 				this->_asmLevel.current = this->_asmLevel.desired = ambient ? level : 0;
 				this->_focusOnVoice.current = this->_focusOnVoice.desired = voice;
+				return true;
 			}
 		}
 	}
@@ -514,8 +515,10 @@ void Headphones::requestAmbientState()
 			this->_ambientSoundControl.current = this->_ambientSoundControl.desired = enabled;
 			this->_asmLevel.current = this->_asmLevel.desired = ambient ? level : 0;
 			this->_focusOnVoice.current = this->_focusOnVoice.desired = ambient && voice;
+			return true;
 		}
 	}
+	return false;
 }
 
 // --- Optional features (auto power off, firmware, codec, speak-to-chat, adaptive volume) ---
