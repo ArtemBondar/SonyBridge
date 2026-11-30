@@ -84,12 +84,41 @@ import SwiftUI
         let battery = model.hasDualBattery ? levels.min() : (model.batteryLevel >= 0 ? model.batteryLevel : nil)
         let text = model.connected ? battery.map { "\($0)" } ?? "–" : ""
         let button = statusItem.button
-        button?.image = NSImage(systemSymbolName: "headphones", accessibilityDescription: "Headphones")
-        button?.image?.isTemplate = true
-        button?.imagePosition = .imageLeft
-        button?.title = text
+        button?.image = Self.batteryIcon(text: model.connected ? text : "–")
+        button?.imagePosition = .imageOnly
+        button?.title = ""
         button?.appearsDisabled = !model.connected
         button?.toolTip = model.connected ? "\(model.deviceName) · Battery \(battery.map { "\($0)%" } ?? "unknown")" : "SonyBridge · No headphones connected"
+    }
+
+    // One template image keeps the battery number within a compact headphone outline.
+    private static func batteryIcon(text: String) -> NSImage {
+        let size = NSSize(width: 24, height: 18)
+        let image = NSImage(size: size, flipped: false) { _ in
+            NSColor.black.setStroke()
+            NSColor.black.setFill()
+            let band = NSBezierPath()
+            band.lineWidth = 1.5
+            band.lineCapStyle = .round
+            band.move(to: NSPoint(x: 2.5, y: 6))
+            band.line(to: NSPoint(x: 2.5, y: 8.5))
+            band.curve(to: NSPoint(x: 21.5, y: 8.5),
+                       controlPoint1: NSPoint(x: 2.5, y: 19),
+                       controlPoint2: NSPoint(x: 21.5, y: 19))
+            band.line(to: NSPoint(x: 21.5, y: 6))
+            band.stroke()
+            NSBezierPath(roundedRect: NSRect(x: 1, y: 3, width: 3, height: 6), xRadius: 1.3, yRadius: 1.3).fill()
+            NSBezierPath(roundedRect: NSRect(x: 20, y: 3, width: 3, height: 6), xRadius: 1.3, yRadius: 1.3).fill()
+            let font = NSFont.monospacedDigitSystemFont(ofSize: text.count > 2 ? 6.5 : 8, weight: .semibold)
+            let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
+            let label = text as NSString
+            let labelSize = label.size(withAttributes: attributes)
+            label.draw(at: NSPoint(x: (size.width - labelSize.width) / 2, y: 2.5), withAttributes: attributes)
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = text == "–" ? "Headphones, battery unknown" : "Headphones, battery \(text) percent"
+        return image
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
