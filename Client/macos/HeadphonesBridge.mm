@@ -56,6 +56,7 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name);
     // All device I/O runs on this serial queue. Bluetooth commands are stateful, and serializing reads with
     // writes also prevents a slow capability probe from racing a user action or dynamic refresh.
     dispatch_queue_t _cmdQueue;
+    dispatch_group_t _cleanupGroup;
     IOBluetoothUserNotification *_connectNotification;
 }
 
@@ -65,6 +66,7 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name);
         _initialized = false;
         _sessionGeneration = 0;
         _cmdQueue = dispatch_queue_create("com.sonybridge.commands", DISPATCH_QUEUE_SERIAL);
+        _cleanupGroup = dispatch_group_create();
         _connectNotification = [IOBluetoothDevice registerForConnectNotifications:self selector:@selector(bluetoothDeviceConnected:device:)];
     }
     return self;
@@ -297,6 +299,8 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
     // Drain operations belonging to the previous session before opening a new channel. Otherwise
     // a queued old-session probe can send through the shared BluetoothWrapper after reconnect.
     dispatch_async(_cmdQueue, ^{
+    // Do not start a new connection until asynchronous teardown has finished.
+    dispatch_group_wait(self->_cleanupGroup, DISPATCH_TIME_FOREVER);
     try {
         _bt->connect([address UTF8String]);
     } catch (const std::exception &exc) {
@@ -349,11 +353,17 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
             self->_deferredStatusCompletion = nil;
         }
     });
-    if (_bt) _bt->disconnect();
     _hp.reset();
     _deviceName = nil;
     _deviceMac = nil;
     _initialized = false;
+    if (_bt) {
+        dispatch_group_enter(_cleanupGroup);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            self->_bt->disconnect();
+            dispatch_group_leave(self->_cleanupGroup);
+        });
+    }
 }
 
 - (void)refreshStatusWithCompletion:(void (^)(BOOL))completion {

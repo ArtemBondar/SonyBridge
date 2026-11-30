@@ -51,6 +51,9 @@ public:
     SonyProtocolVersion protocolVersion = SonyProtocolVersion::V1;
 
 private:
+    // Serializes thread creation, shutdown, and joining when connect and disconnect overlap.
+    std::mutex lifecycleMtx;
+    void disconnectLocked() noexcept;
     void *rfcommDevice = nullptr;
     // Owning (+1, CFBridgingRetain) reference to the open IOBluetoothRFCOMMChannel, or null. Guarded by
     // channelMtx: readers take their own strong reference under the lock, so a remote close on the main

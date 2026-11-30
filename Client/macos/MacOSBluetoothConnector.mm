@@ -151,9 +151,10 @@ void MacOSBluetoothConnector::connectToMac(MacOSBluetoothConnector* macOSBluetoo
     lk.unlock();
 }
 void MacOSBluetoothConnector::connect(const std::string& addrStr){
+    std::lock_guard<std::mutex> lifecycleGuard(lifecycleMtx);
     // Reconnects must reap the previous worker first. Assigning over a joinable std::thread terminates.
     if (uthread.joinable()) {
-        disconnect();
+        disconnectLocked();
     }
     // convert mac address to nsstring
     NSString *addressNSString = [NSString stringWithCString:addrStr.c_str() encoding:[NSString defaultCStringEncoding]];
@@ -271,6 +272,12 @@ std::vector<BluetoothDevice> MacOSBluetoothConnector::getConnectedDevices()
 }
 
 void MacOSBluetoothConnector::disconnect() noexcept
+{
+    std::lock_guard<std::mutex> lifecycleGuard(lifecycleMtx);
+    disconnectLocked();
+}
+
+void MacOSBluetoothConnector::disconnectLocked() noexcept
 {
     // running=false must be stored under disconnectionMutex: connectToMac's untimed wait
     // would otherwise miss a notify racing its predicate check and never wake.
