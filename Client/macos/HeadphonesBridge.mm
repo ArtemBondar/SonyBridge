@@ -35,6 +35,7 @@ static const unsigned kBatteryPollEveryNTicks = 15;
 static NSString *SHCNormalizedAddress(NSString *address) {
     return [[address uppercaseString] stringByReplacingOccurrencesOfString:@"-" withString:@":"];
 }
+static BOOL SHCLooksLikeSonyHeadset(NSString *name);
 
 @implementation HeadphonesBridge {
     std::unique_ptr<BluetoothWrapper> _bt;
@@ -49,6 +50,7 @@ static NSString *SHCNormalizedAddress(NSString *address) {
     // All device I/O runs on this serial queue. Bluetooth commands are stateful, and serializing reads with
     // writes also prevents a slow capability probe from racing a user action or dynamic refresh.
     dispatch_queue_t _cmdQueue;
+    IOBluetoothUserNotification *_connectNotification;
 }
 
 - (instancetype)init {
@@ -56,8 +58,21 @@ static NSString *SHCNormalizedAddress(NSString *address) {
         _bt = std::make_unique<BluetoothWrapper>(std::make_unique<MacOSBluetoothConnector>());
         _initialized = false;
         _cmdQueue = dispatch_queue_create("com.sonybridge.commands", DISPATCH_QUEUE_SERIAL);
+        _connectNotification = [IOBluetoothDevice registerForConnectNotifications:self selector:@selector(bluetoothDeviceConnected:device:)];
     }
     return self;
+}
+
+- (void)bluetoothDeviceConnected:(IOBluetoothUserNotification *)notification device:(IOBluetoothDevice *)device {
+    NSString *lastAddress = [[NSUserDefaults standardUserDefaults] stringForKey:@"LastSonyHeadphoneAddress"];
+    BOOL knownDevice = lastAddress && [SHCNormalizedAddress(device.addressString ?: @"") isEqualToString:SHCNormalizedAddress(lastAddress)];
+    if (!knownDevice && !SHCLooksLikeSonyHeadset(device.name)) return;
+    NSString *address = device.addressString;
+    if (address) dispatch_async(dispatch_get_main_queue(), ^{ if (self.deviceConnectedHandler) self.deviceConnectedHandler(address); });
+}
+
+- (void)dealloc {
+    [_connectNotification unregister];
 }
 
 - (BOOL)connected {
@@ -234,6 +249,36 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
         return;
     }
 
+    [self connectDevice:device completion:completion];
+}
+
+- (void)autoConnectWithCompletion:(void (^)(BOOL, NSString * _Nullable))completion {
+    NSString *lastAddress = [[NSUserDefaults standardUserDefaults] stringForKey:@"LastSonyHeadphoneAddress"];
+    IOBluetoothDevice *candidate = nil;
+    IOBluetoothDevice *lastDevice = nil;
+    IOBluetoothDevice *soleSony = nil;
+    NSUInteger sonyCount = 0;
+    for (IOBluetoothDevice *device in [IOBluetoothDevice pairedDevices]) {
+        if (lastAddress && [SHCNormalizedAddress([device addressString] ?: @"") isEqualToString:SHCNormalizedAddress(lastAddress)]) {
+            lastDevice = device;
+            if ([device isConnected]) { candidate = device; break; }
+        }
+        if (!candidate && [device isConnected] && SHCLooksLikeSonyHeadset([device name])) candidate = device;
+        if (SHCLooksLikeSonyHeadset([device name])) { soleSony = device; sonyCount++; }
+    }
+    if (!candidate) candidate = lastDevice ?: (sonyCount == 1 ? soleSony : nil);
+    if (!candidate) { completion(NO, nil); return; }
+    [self connectDevice:candidate completion:completion];
+}
+
+- (void)autoConnectToAddress:(NSString *)address completion:(void (^)(BOOL, NSString * _Nullable))completion {
+    IOBluetoothDevice *device = [IOBluetoothDevice deviceWithAddressString:address];
+    if (!device) { completion(NO, @"Bluetooth device is no longer available."); return; }
+    [self connectDevice:device completion:completion];
+}
+
+- (void)connectDevice:(IOBluetoothDevice *)device completion:(void (^)(BOOL, NSString * _Nullable))completion {
+
     // A device without an address string would hand std::string a null char* below (undefined
     // behaviour); getConnectedDevices() applies the same guard.
     NSString *address = [device addressString];
@@ -244,8 +289,10 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
 
     try {
         _bt->connect([address UTF8String]);
-    } catch (RecoverableException &exc) {
-        completion(NO, @(exc.what()));
+    } catch (const std::exception &exc) {
+        NSString *message = @(exc.what());
+        NSLog(@"SonyBridge: Bluetooth connection failed: %@", message);
+        completion(NO, message);
         return;
     }
 
@@ -259,6 +306,7 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
 
     if (!_bt->isConnected()) {
         _bt->disconnect();
+        NSLog(@"SonyBridge: Bluetooth control channel timed out");
         completion(NO, @"Connection timed out.");
         return;
     }
@@ -268,9 +316,13 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
     _hp = std::make_shared<Headphones>(*_bt);
     // Lets requestBattery() probe the per-earbud layout first on TWS models (WF-*/LinkBuds).
     _hp->setDeviceName(_deviceName ? [_deviceName UTF8String] : "");
+    NSString *batteryKey = [@"SonyBatterySubtype." stringByAppendingString:SHCNormalizedAddress(_deviceMac)];
+    NSNumber *batterySubtype = [[NSUserDefaults standardUserDefaults] objectForKey:batteryKey];
+    if (batterySubtype) _hp->setPreferredDualBatterySubtype(batterySubtype.intValue);
     // A link the headset dropped on its own never went through -disconnect, so reset here: every new
     // Headphones needs the init handshake (its reply also gates the multipoint reads).
     _initialized = false;
+    [[NSUserDefaults standardUserDefaults] setObject:_deviceMac forKey:@"LastSonyHeadphoneAddress"];
     completion(YES, nil);
 }
 
@@ -285,6 +337,7 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
 - (void)refreshStatusWithCompletion:(void (^)(BOOL))completion {
     if (!_hp || !self.connected) { completion(NO); return; }
     auto hp = _hp;
+    NSString *address = [_deviceMac copy];
     dispatch_async(_cmdQueue, ^{
         // Every method chooses its command family from the SDP-confirmed protocol version. This is
         // essential for v1: 0x22 powers off an XM4 but requests battery state on v2.
@@ -294,9 +347,15 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
         BOOL ambientRead = NO;
         try { ambientRead = hp->requestAmbientState(); } catch (std::exception &exc) {}
         try { hp->requestBattery(); } catch (std::exception &exc) {}
+        if (!hp->hasBattery()) NSLog(@"SonyBridge: headset did not provide a battery reading during initial refresh");
+        if (hp->preferredDualBatterySubtype() >= 0) {
+            NSString *key = [@"SonyBatterySubtype." stringByAppendingString:SHCNormalizedAddress(address ?: @"")];
+            [[NSUserDefaults standardUserDefaults] setInteger:hp->preferredDualBatterySubtype() forKey:key];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(ambientRead); });
         try { hp->requestEqualizer(); } catch (std::exception &exc) {}
         try { hp->requestDsee(); } catch (std::exception &exc) {}
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(ambientRead); });
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
 
         // ...then the optional-feature probes and the multipoint discovery (its general-settings slot search),
         // which can each take a couple seconds to time out on a device that doesn't support them. Update the
@@ -394,15 +453,14 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
 - (void)refreshDynamicWithCompletion:(void (^)(BOOL))completion {
     if (!_hp || !self.connected) { completion(NO); return; }
     auto hp = _hp;
-    BOOL isV2 = _bt->getProtocolVersion() == SonyProtocolVersion::V2;
     dispatch_async(_cmdQueue, ^{
         // The headphone's physical button only changes ambient/NC, so that's all we poll (keeps traffic low).
         // requestAmbientState() is protocol-aware (v2 uses 66 17, v1 uses 66 02), so this is safe on both.
         BOOL ambientRead = NO;
         try { ambientRead = hp->requestAmbientState(); } catch (std::exception &exc) {}
-        // Battery drains, earbuds get docked and the case charges them, so re-read it too - but only
-        // every Nth poll, since it costs up to three inquiries on TWS. v2 only: 0x22 is POWER_OFF on v1.
-        if (isV2 && self->_dynamicTick++ % kBatteryPollEveryNTicks == 0) {
+        // Retry missing readings promptly, then poll at the normal interval. requestBattery chooses
+        // the protocol-specific command, including the safe v1 battery inquiry.
+        if (!hp->hasBattery() || self->_dynamicTick++ % kBatteryPollEveryNTicks == 0) {
             try { hp->requestBattery(); } catch (std::exception &exc) {}
         }
         dispatch_async(dispatch_get_main_queue(), ^{ completion(ambientRead); });

@@ -52,6 +52,9 @@ public:
 	// Model name of the connected device (e.g. "WF-1000XM5"). Only a hint: it picks which battery
 	// layout to probe first, so set it before the first requestBattery() to save a timed-out inquiry.
 	void setDeviceName(const std::string& name);
+	// Hint from a prior successful dual-battery response; never treated as proof of support.
+	void setPreferredDualBatterySubtype(int subtype);
+	int preferredDualBatterySubtype() const;
 
 	// Battery. getBatteryLevel() returns -1 until requestBattery() succeeds.
 	// For TWS earbuds requestBattery() also fills the per-earbud + case levels (hasDualBattery()).
@@ -160,6 +163,7 @@ private:
 	bool _batteryRightCharging = false;
 	bool _batteryCaseCharging = false;
 	std::string _deviceName;
+	int _preferredDualBatterySubtype = -1;
 
 	bool _looksLikeEarbuds() const;
 	// The WH-1000XM6 speaks a different layout for two v2 commands: noise-control state is read via inquired

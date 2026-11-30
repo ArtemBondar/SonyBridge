@@ -361,6 +361,30 @@ int main()
 	require(!zeros.requestAmbientState(), "invalid ambient response was reported as successful");
 	require(zeros.getAmbientSoundControl() && zeros.getAsmLevel() == 7, "a zeroed 67 17 reply overwrote the state");
 
+	// A known working earbud battery subtype should be tried first, but stale hints must fall back.
+	auto fakeBattery = std::make_unique<FakeV2Connector>();
+	auto* observedBattery = fakeBattery.get();
+	observedBattery->reply = [](const Buffer& request) -> Buffer {
+		if (request == bytes({ 0x22, 0x01 })) return bytes({ 0x23, 0x01, 80, 0, 70, 0 });
+		return {};
+	};
+	BluetoothWrapper batteryConnection(std::move(fakeBattery));
+	Headphones earbuds(batteryConnection);
+	earbuds.setDeviceName("WF-C700N");
+	earbuds.setPreferredDualBatterySubtype(V2Command::BATTERY_SUB_DUAL2);
+	earbuds.requestBattery();
+	require(observedBattery->sentPayloads.front() == bytes({ 0x22, 0x01 }), "cached battery subtype was not tried first");
+	require(earbuds.getBatteryLeft() == 80 && earbuds.getBatteryRight() == 70, "cached battery response was not read");
+	observedBattery->sentPayloads.clear();
+	observedBattery->reply = [](const Buffer& request) -> Buffer {
+		if (request == bytes({ 0x22, 0x09 })) return bytes({ 0x23, 0x09, 65, 0, 60, 0 });
+		return {};
+	};
+	earbuds.requestBattery();
+	require(observedBattery->sent(bytes({ 0x22, 0x09 })) && earbuds.getBatteryRight() == 60,
+		"stale cached battery subtype did not fall back");
+	require(earbuds.preferredDualBatterySubtype() == V2Command::BATTERY_SUB_DUAL, "successful fallback was not remembered");
+
 	// Malformed inbound frames on the untrusted parser path must throw the recoverable type.
 	// 61 (0x3D) is the escape sentry; a lone one at buffer end and one followed by a
 	// non-escapable byte are the two unescape rejection paths.

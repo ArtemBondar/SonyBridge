@@ -95,6 +95,11 @@ final class HeadphonesModel: ObservableObject {
 
     private var pollTimer: Timer?
     private var dynamicTimer: Timer?
+    private var dynamicRefreshInFlight = false
+    private var autoConnectTimer: Timer?
+    private var automaticConnectionPaused = false
+    private var pendingAutomaticConnection = false
+    private var pendingAutomaticAddress: String?
 
     // Slider-drag coalescing (mirrors the ImGui in-flight gate in CrossPlatformGUI).
     // While an exchange is in flight, only the latest value is remembered; when the
@@ -110,22 +115,61 @@ final class HeadphonesModel: ObservableObject {
     private var s2cAutoDisablePending = false
 
     func connect() {
+        automaticConnectionPaused = false
+        connect(automatically: false)
+    }
+
+    func startAutomaticConnection() {
+        guard autoConnectTimer == nil else { return }
+        bridge.deviceConnectedHandler = { [weak self] address in
+            guard let self = self, !self.automaticConnectionPaused else { return }
+            if self.connecting {
+                self.pendingAutomaticConnection = true
+                self.pendingAutomaticAddress = address
+            } else {
+                self.connect(automatically: true, address: address)
+            }
+        }
+        let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
+            self?.connect(automatically: true)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        autoConnectTimer = timer
+        connect(automatically: true)
+    }
+
+    private func connect(automatically: Bool, address: String? = nil) {
+        guard !connecting && !connected && (!automatically || !automaticConnectionPaused) else { return }
         connecting = true
         errorMessage = nil
-        // Defer so SwiftUI can render the "Connecting…" state before the modal picker blocks the main thread.
         DispatchQueue.main.async {
-            self.bridge.scanAndConnect { ok, error in
+            let completion: (Bool, String?) -> Void = { ok, error in
                 self.connecting = false
                 if ok {
+                    self.pendingAutomaticConnection = false
+                    self.pendingAutomaticAddress = nil
                     self.s2cAutoDisablePending = true
                     self.syncFromBridge()
                     self.syncBatteryFromBridge()
                     self.startWatchingConnection()
                     self.refreshStatus()
                     self.startDynamicPolling()
-                } else if let error = error {
+                } else if !automatically, let error = error {
                     self.errorMessage = error
                 }
+                if !ok && self.pendingAutomaticConnection {
+                    self.pendingAutomaticConnection = false
+                    let address = self.pendingAutomaticAddress
+                    self.pendingAutomaticAddress = nil
+                    self.connect(automatically: true, address: address)
+                }
+            }
+            if automatically, let address = address {
+                self.bridge.autoConnect(toAddress: address, completion: completion)
+            } else if automatically {
+                self.bridge.autoConnect(completion: completion)
+            } else {
+                self.bridge.scanAndConnect(completion: completion)
             }
         }
     }
@@ -264,7 +308,10 @@ final class HeadphonesModel: ObservableObject {
             if tick % 5 == 0 && self.hasPairedDevices && !self.multipointBusy && !self.refreshingMultipoint {
                 self.bridge.refreshMultipoint { self.syncMultipointFromBridge() }
             }
+            guard !self.dynamicRefreshInFlight else { return }
+            self.dynamicRefreshInFlight = true
             self.bridge.refreshDynamic { ambientRead in
+                self.dynamicRefreshInFlight = false
                 // Only publish what refreshDynamic actually re-read: ambient/NC state and the battery.
                 // EQ and DSEE aren't re-read on this path - they'd come straight back from the C++ cache,
                 // so a failed write would snap back two seconds later and an EQ drag would fight the timer.
@@ -341,6 +388,9 @@ final class HeadphonesModel: ObservableObject {
     }
 
     func disconnect() {
+        automaticConnectionPaused = true
+        pendingAutomaticConnection = false
+        pendingAutomaticAddress = nil
         stopWatchingConnection()
         stopDynamicPolling()
         pendingPush = nil

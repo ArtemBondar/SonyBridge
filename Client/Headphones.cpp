@@ -104,6 +104,14 @@ void Headphones::setDeviceName(const std::string& name)
 	this->_deviceName = name;
 }
 
+void Headphones::setPreferredDualBatterySubtype(int subtype)
+{
+	if (subtype == V2Command::BATTERY_SUB_DUAL || subtype == V2Command::BATTERY_SUB_DUAL2)
+		_preferredDualBatterySubtype = subtype;
+}
+
+int Headphones::preferredDualBatterySubtype() const { return _preferredDualBatterySubtype; }
+
 // True for Sony's true-wireless earbuds, which report a battery per earbud instead of one for the
 // whole device. Only used to pick the probe order - an unrecognised name still finds both layouts,
 // just one timed-out inquiry slower.
@@ -133,6 +141,7 @@ bool Headphones::_requestDualBattery(unsigned char subType)
 		return false;
 	}
 	if (resp.size() < 6) return false;
+	_preferredDualBatterySubtype = subType;
 
 	const int left = (unsigned char)resp[2];
 	const int right = (unsigned char)resp[4];
@@ -198,8 +207,10 @@ void Headphones::requestBattery()
 	// levels entirely.
 	if (this->_looksLikeEarbuds())
 	{
-		if (this->_requestDualBattery(V2Command::BATTERY_SUB_DUAL)
-			|| this->_requestDualBattery(V2Command::BATTERY_SUB_DUAL2))
+		const auto first = _preferredDualBatterySubtype == V2Command::BATTERY_SUB_DUAL2
+			? V2Command::BATTERY_SUB_DUAL2 : V2Command::BATTERY_SUB_DUAL;
+		const auto second = first == V2Command::BATTERY_SUB_DUAL ? V2Command::BATTERY_SUB_DUAL2 : V2Command::BATTERY_SUB_DUAL;
+		if (this->_requestDualBattery(first) || this->_requestDualBattery(second))
 		{
 			int caseLevel = -1; bool caseCharging = false;
 			if (this->_requestSingleBattery(V2Command::BATTERY_SUB_CASE, caseLevel, caseCharging)) {
