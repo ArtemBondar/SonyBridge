@@ -20,17 +20,22 @@ MacOSBluetoothConnector::~MacOSBluetoothConnector()
 @implementation AsyncCommDelegate {
 }
 - (void)rfcommChannelClosed:(IOBluetoothRFCOMMChannel *)rfcommChannel{
+    // The connector worker can release its delegate as soon as handleChannelClosed wakes it.
+    // Keep this receiver alive through the callback, and stop new callbacks on the closed channel.
+    __attribute__((objc_precise_lifetime)) AsyncCommDelegate *keepAlive = self;
+    (void)keepAlive;
+    [rfcommChannel setDelegate:nil];
 #ifdef SHC_DEBUG_PROTOCOL
     fprintf(stderr, "[connect] rfcommChannelClosed\n");
 #endif
     delegateCPP->handleChannelClosed();
 }
 
-#ifdef SHC_DEBUG_PROTOCOL
 - (void)rfcommChannelOpenComplete:(IOBluetoothRFCOMMChannel *)rfcommChannel status:(IOReturn)error {
-    fprintf(stderr, "[connect] rfcommChannelOpenComplete status=0x%x\n", error);
+    if (error != kIOReturnSuccess) {
+        NSLog(@"SonyBridge: RFCOMM open failed with status 0x%08x", error);
+    }
 }
-#endif
 
 -(void)rfcommChannelData:(IOBluetoothRFCOMMChannel *)rfcommChannel data:(void *)dataPointer length:(size_t)dataLength
 {
@@ -110,7 +115,9 @@ void MacOSBluetoothConnector::connectToMac(MacOSBluetoothConnector* macOSBluetoo
         return;
     }
     // setup delegate
-    AsyncCommDelegate* asyncCommDelegate = [[AsyncCommDelegate alloc] init];
+    // IOBluetooth does not retain its delegate. ARC may otherwise release this local after its
+    // last use in the open block, long before the worker finishes waiting for disconnection.
+    __attribute__((objc_precise_lifetime)) AsyncCommDelegate* asyncCommDelegate = [[AsyncCommDelegate alloc] init];
     asyncCommDelegate->delegateCPP = macOSBluetoothConnector;
     // The async channel's callbacks need a running run loop. This worker parks below, so
     // create and publish the channel on the main run loop before allowing it to deliver callbacks.
