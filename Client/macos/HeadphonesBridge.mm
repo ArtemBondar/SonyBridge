@@ -4,6 +4,7 @@
 //
 
 #import "HeadphonesBridge.h"
+#import "DiagnosticLogging.h"
 #import <IOBluetoothUI/IOBluetoothUI.h>
 #import <IOBluetooth/IOBluetooth.h>
 #import <os/log.h>
@@ -322,6 +323,7 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
                 [self finishConnectingDevice:device deadline:deadline completion:completion];
             });
         } else {
+            SHC_DIAGNOSTIC(@"SonyBridge: RFCOMM channel did not become open within 8000 ms; cleaning up");
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 self->_bt->disconnect();
                 dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, @"Connection timed out."); });
@@ -333,7 +335,8 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
     _deviceName = [device nameOrAddress];
     _deviceMac = [device addressString];
     _hp = std::make_shared<Headphones>(*_bt);
-    ++_sessionGeneration;
+    auto generation = ++_sessionGeneration;
+    SHC_DIAGNOSTIC(@"SonyBridge: session=%llu connected protocol=%s", (unsigned long long)generation, _bt->getProtocolVersion() == SonyProtocolVersion::V2 ? "V2" : "V1");
     // Lets requestBattery() probe the per-earbud layout first on TWS models (WF-*/LinkBuds).
     _hp->setDeviceName(_deviceName ? [_deviceName UTF8String] : "");
     NSString *batteryKey = [@"SonyBatterySubtype." stringByAppendingString:SHCNormalizedAddress(_deviceMac)];
@@ -347,6 +350,8 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
 }
 
 - (void)disconnect {
+    auto generation = _sessionGeneration.load();
+    SHC_DIAGNOSTIC(@"SonyBridge: session=%llu disconnect requested", (unsigned long long)generation);
     ++_sessionGeneration;
     dispatch_async(_cmdQueue, ^{
         if (self->_deferredStatusGeneration != self->_sessionGeneration.load()) {
@@ -377,8 +382,16 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
         // Every method chooses its command family from the SDP-confirmed protocol version. This is
         // essential for v1: 0x22 powers off an XM4 but requests battery state on v2.
         if (!self->_initialized.load()) {
-            try { hp->initDevice(); if (current()) self->_initialized = true; }
-            catch (std::exception &exc) { os_log_error(OS_LOG_DEFAULT, "SonyBridge: initialization failed: %{public}s", exc.what()); }
+            auto started = std::chrono::steady_clock::now();
+            SHC_DIAGNOSTIC(@"SonyBridge: session=%llu initialization started", (unsigned long long)generation);
+            try {
+                hp->initDevice();
+                if (current()) self->_initialized = true;
+                SHC_DIAGNOSTIC(@"SonyBridge: session=%llu initialization completed elapsed_ms=%lld current=%d", (unsigned long long)generation, (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count(), current());
+            } catch (std::exception &exc) {
+                SHC_DIAGNOSTIC(@"SonyBridge: session=%llu initialization failed elapsed_ms=%lld", (unsigned long long)generation, (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
+                os_log_error(OS_LOG_DEFAULT, "SonyBridge: initialization failed: %{public}s", exc.what());
+            }
         }
         if (!current()) return;
         if (!self->_initialized.load()) {
@@ -511,8 +524,17 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
             return;
         }
         if (!self->_initialized.load()) {
-            try { hp->initDevice(); if (self->_sessionGeneration.load() == generation) self->_initialized = true; }
-            catch (std::exception &exc) { os_log_error(OS_LOG_DEFAULT, "SonyBridge: initialization retry failed: %{public}s", exc.what()); }
+            auto started = std::chrono::steady_clock::now();
+            SHC_DIAGNOSTIC(@"SonyBridge: session=%llu initialization retry started", (unsigned long long)generation);
+            try {
+                hp->initDevice();
+                bool current = self->_sessionGeneration.load() == generation;
+                if (current) self->_initialized = true;
+                SHC_DIAGNOSTIC(@"SonyBridge: session=%llu initialization retry completed elapsed_ms=%lld current=%d", (unsigned long long)generation, (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count(), current);
+            } catch (std::exception &exc) {
+                SHC_DIAGNOSTIC(@"SonyBridge: session=%llu initialization retry failed elapsed_ms=%lld", (unsigned long long)generation, (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
+                os_log_error(OS_LOG_DEFAULT, "SonyBridge: initialization retry failed: %{public}s", exc.what());
+            }
         }
         if (self->_sessionGeneration.load() != generation || !self->_initialized.load()) {
             dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });

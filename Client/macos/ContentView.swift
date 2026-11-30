@@ -10,6 +10,7 @@ struct ContentView: View {
     @StateObject private var model = HeadphonesModel.shared
     @State private var showAbout = false
     @AppStorage(AppTheme.storageKey) private var theme = AppTheme.refinedDark
+    @AppStorage("ExtendedDiagnosticLogging") private var extendedDiagnosticLogging = false
     @Environment(\.colorScheme) private var colorScheme
 
     private var palette: Palette { theme.palette(colorScheme) }
@@ -50,6 +51,9 @@ struct ContentView: View {
             ConnectButton(model: model)
                 .padding(.horizontal, 40)
             Spacer()
+            diagnosticLoggingToggle
+                .padding(.horizontal, 24)
+                .padding(.bottom, 20)
         }
     }
 
@@ -104,9 +108,7 @@ struct ContentView: View {
         if model.supportsDsee {
             dseeCard
         }
-        if model.hasAdaptiveVolume || model.hasSpeakToChat || model.hasAutoPowerOff || model.hasMultipointSetting {
-            settingsCard
-        }
+        settingsCard
         if let error = model.errorMessage {
             Text(error)
                 .font(.system(size: 12))
@@ -263,6 +265,7 @@ struct ContentView: View {
     private var settingsCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             cardTitle("Settings")
+            diagnosticLoggingToggle
             if model.hasAdaptiveVolume {
                 settingToggle("Adaptive Volume", "Auto-adjust volume by surroundings",
                               on: model.adaptiveVolume) { model.setAdaptiveVolume($0) }
@@ -302,6 +305,15 @@ struct ContentView: View {
             }
         }
         .themedCard()
+    }
+
+    private var diagnosticLoggingToggle: some View {
+        SwitchRow("Extended diagnostic logging", isOn: $extendedDiagnosticLogging) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Extended diagnostic logging").font(.system(size: 14, weight: .semibold)).foregroundColor(palette.primary)
+                Text("Record connection and protocol failures for troubleshooting").font(.system(size: 11)).foregroundColor(palette.secondary)
+            }
+        }
     }
 
     private func settingToggle(_ title: String, _ subtitle: String, on: Bool, action: @escaping (Bool) -> Void) -> some View {

@@ -1,4 +1,7 @@
 #include "MacOSBluetoothConnector.h"
+#import "DiagnosticLogging.h"
+
+static std::atomic<unsigned long long> nextAttemptId{0};
 
 MacOSBluetoothConnector::MacOSBluetoothConnector()
 {
@@ -14,6 +17,7 @@ MacOSBluetoothConnector::~MacOSBluetoothConnector()
 @interface AsyncCommDelegate : NSObject <IOBluetoothRFCOMMChannelDelegate> {
 @public
     MacOSBluetoothConnector* delegateCPP;
+    unsigned long long attemptId;
 }
 @end
 
@@ -28,10 +32,12 @@ MacOSBluetoothConnector::~MacOSBluetoothConnector()
 #ifdef SHC_DEBUG_PROTOCOL
     fprintf(stderr, "[connect] rfcommChannelClosed\n");
 #endif
+    SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu RFCOMM channel closed by peer", attemptId);
     delegateCPP->handleChannelClosed();
 }
 
 - (void)rfcommChannelOpenComplete:(IOBluetoothRFCOMMChannel *)rfcommChannel status:(IOReturn)error {
+    SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu RFCOMM open completion status=0x%08x", attemptId, (unsigned)error);
     if (error != kIOReturnSuccess) {
         NSLog(@"SonyBridge: RFCOMM open failed with status 0x%08x", error);
     }
@@ -67,15 +73,22 @@ int MacOSBluetoothConnector::send(char* buf, size_t length)
         std::lock_guard<std::mutex> g(channelMtx);
         channel = (__bridge IOBluetoothRFCOMMChannel*)rfcommchannel;
     }
-    if (channel == nil) throw RecoverableException("Bluetooth connection is closed", false);
+    if (channel == nil) {
+        SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu write failed: channel closed", attemptId.load());
+        throw RecoverableException("Bluetooth connection is closed", false);
+    }
     IOReturn result = [channel writeSync:(void*)buf length:length];
-    if (result != kIOReturnSuccess) throw RecoverableException("Bluetooth write failed", false);
+    if (result != kIOReturnSuccess) {
+        SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu write failed status=0x%08x", attemptId.load(), (unsigned)result);
+        throw RecoverableException("Bluetooth write failed", false);
+    }
     return (int)length;
 }
 
 
 void MacOSBluetoothConnector::connectToMac(MacOSBluetoothConnector* macOSBluetoothConnector, std::promise<void> connectPromise)
 {
+    const auto attempt = macOSBluetoothConnector->attemptId.load();
     // get device
     IOBluetoothDevice *device = (__bridge IOBluetoothDevice *)macOSBluetoothConnector->rfcommDevice;
     // try the v1 service UUID first, then fall back to the v2 (newer-generation) UUID.
@@ -96,6 +109,7 @@ void MacOSBluetoothConnector::connectToMac(MacOSBluetoothConnector* macOSBluetoo
     }
 
     if (sppServiceRecord == nil) {
+        SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu service lookup failed (V1 and V2)", attempt);
         RecoverableException exc = RecoverableException("Couldn't find the Sony service record on this device (neither protocol version) - is this a supported headset?", false);
         std::exception_ptr excPtr = std::make_exception_ptr(exc);
         connectPromise.set_exception(excPtr);
@@ -109,6 +123,7 @@ void MacOSBluetoothConnector::connectToMac(MacOSBluetoothConnector* macOSBluetoo
     fprintf(stderr, "[connect] protocolVersion=%s getRFCOMMChannelID -> 0x%x, channelID=%u\n", protocolVersion == SonyProtocolVersion::V2 ? "V2" : "V1", channelIdStatus, (unsigned)rfcommChannelID);
 #endif
     if (channelIdStatus != kIOReturnSuccess) {
+        SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu channel lookup failed status=0x%08x", attempt, (unsigned)channelIdStatus);
         RecoverableException exc = RecoverableException("Found the Sony service record, but it has no RFCOMM channel.", false);
         std::exception_ptr excPtr = std::make_exception_ptr(exc);
         connectPromise.set_exception(excPtr);
@@ -119,6 +134,8 @@ void MacOSBluetoothConnector::connectToMac(MacOSBluetoothConnector* macOSBluetoo
     // last use in the open block, long before the worker finishes waiting for disconnection.
     __attribute__((objc_precise_lifetime)) AsyncCommDelegate* asyncCommDelegate = [[AsyncCommDelegate alloc] init];
     asyncCommDelegate->delegateCPP = macOSBluetoothConnector;
+    asyncCommDelegate->attemptId = attempt;
+    SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu service found protocol=%s", attempt, protocolVersion == SonyProtocolVersion::V2 ? "V2" : "V1");
     // The async channel's callbacks need a running run loop. This worker parks below, so
     // create and publish the channel on the main run loop before allowing it to deliver callbacks.
     macOSBluetoothConnector->running = true;
@@ -137,6 +154,7 @@ void MacOSBluetoothConnector::connectToMac(MacOSBluetoothConnector* macOSBluetoo
 #ifdef SHC_DEBUG_PROTOCOL
     fprintf(stderr, "[connect] openRFCOMMChannelAsync -> 0x%x\n", openResult);
 #endif
+    SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu RFCOMM open request status=0x%08x closed_during_open=%d", attempt, (unsigned)openResult, closedDuringOpen);
     if (openResult != kIOReturnSuccess || closedDuringOpen) {
         macOSBluetoothConnector->running = false;
         RecoverableException exc = RecoverableException("Could not open the rfcomm.", false);
@@ -167,13 +185,19 @@ void MacOSBluetoothConnector::connect(const std::string& addrStr){
     if (uthread.joinable()) {
         disconnectLocked();
     }
+    const auto attempt = ++nextAttemptId;
+    attemptId = attempt;
+    readTimeoutLogged = false;
+    const auto started = std::chrono::steady_clock::now();
+    SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu connection started", attempt);
     // convert mac address to nsstring
     NSString *addressNSString = [NSString stringWithCString:addrStr.c_str() encoding:[NSString defaultCStringEncoding]];
     // get device based on mac address
     IOBluetoothDevice *device = [IOBluetoothDevice deviceWithAddressString:addressNSString];
     // if device is not connected
     if (![device isConnected]) {
-        [device openConnection];
+        IOReturn status = [device openConnection];
+        SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu base connection request status=0x%08x", attempt, (unsigned)status);
     }
     std::promise<void> connectPromise;
     std::future<void> connectFuture = connectPromise.get_future();
@@ -186,7 +210,9 @@ void MacOSBluetoothConnector::connect(const std::string& addrStr){
     // worker before propagating the exception so destruction cannot encounter a joinable thread.
     try {
         connectFuture.get();
+        SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu setup submitted elapsed_ms=%lld", attempt, (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
     } catch (...) {
+        SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu setup failed elapsed_ms=%lld", attempt, (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
         // running=false must be stored under disconnectionMutex: connectToMac's untimed wait
         // would otherwise miss a notify racing its predicate check and never wake.
         {
@@ -229,9 +255,13 @@ int MacOSBluetoothConnector::recv(char* buf, size_t length)
     bool gotData = receiveDataConditionVariable.wait_for(g, std::chrono::milliseconds(2500),
         [this]{ return !receivedBytes.empty() || !running; });
     if (!running && receivedBytes.empty()) {
+        SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu read failed: connection closed", attemptId.load());
         throw RecoverableException("Bluetooth connection closed", false);
     }
     if (!gotData || receivedBytes.empty()) {
+        if (SHCDiagnosticsEnabled() && !readTimeoutLogged.exchange(true)) {
+            SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu first read timeout after 2500 ms (additional timeouts suppressed)", attemptId.load());
+        }
         throw RecoverableException("recv timed out", false);
     }
 
@@ -290,6 +320,9 @@ void MacOSBluetoothConnector::disconnect() noexcept
 
 void MacOSBluetoothConnector::disconnectLocked() noexcept
 {
+    if (running || uthread.joinable()) {
+        SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu disconnect cleanup started", attemptId.load());
+    }
     // running=false must be stored under disconnectionMutex: connectToMac's untimed wait
     // would otherwise miss a notify racing its predicate check and never wake.
     {

@@ -61,6 +61,8 @@ private:
     void *rfcommchannel = nullptr;
     std::mutex channelMtx;
     std::thread uthread;
+    std::atomic<unsigned long long> attemptId{0};
+    std::atomic<bool> readTimeoutLogged{false};
     //Total bytes across receivedBytes; guarded by receiveDataMutex.
     size_t receivedBytesTotal = 0;
 };
