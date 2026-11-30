@@ -6,6 +6,7 @@
 #import "HeadphonesBridge.h"
 #import <IOBluetoothUI/IOBluetoothUI.h>
 #import <IOBluetooth/IOBluetooth.h>
+#import <os/log.h>
 
 #include <atomic>
 #include <memory>
@@ -358,7 +359,7 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
         // essential for v1: 0x22 powers off an XM4 but requests battery state on v2.
         if (!self->_initialized.load()) {
             try { hp->initDevice(); if (current()) self->_initialized = true; }
-            catch (std::exception &exc) { NSLog(@"SonyBridge: initialization failed: %s", exc.what()); }
+            catch (std::exception &exc) { os_log_error(OS_LOG_DEFAULT, "SonyBridge: initialization failed: %{public}s", exc.what()); }
         }
         if (!current()) return;
         if (!self->_initialized.load()) {
@@ -367,7 +368,7 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
         }
         BOOL ambientRead = NO;
         try { ambientRead = hp->requestAmbientState(); }
-        catch (std::exception &exc) { NSLog(@"SonyBridge: ambient read failed: %s", exc.what()); }
+        catch (std::exception &exc) { os_log_error(OS_LOG_DEFAULT, "SonyBridge: ambient read failed: %{public}s", exc.what()); }
         if (!current()) return;
         try { hp->requestBattery(); } catch (std::exception &exc) {}
         if (!current()) return;
@@ -488,7 +489,7 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
         }
         if (!self->_initialized.load()) {
             try { hp->initDevice(); if (self->_sessionGeneration.load() == generation) self->_initialized = true; }
-            catch (std::exception &exc) { NSLog(@"SonyBridge: initialization retry failed: %s", exc.what()); }
+            catch (std::exception &exc) { os_log_error(OS_LOG_DEFAULT, "SonyBridge: initialization retry failed: %{public}s", exc.what()); }
         }
         if (self->_sessionGeneration.load() != generation || !self->_initialized.load()) {
             dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
@@ -498,7 +499,7 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
         // requestAmbientState() is protocol-aware (v2 uses 66 17, v1 uses 66 02), so this is safe on both.
         BOOL ambientRead = NO;
         try { ambientRead = hp->requestAmbientState(); }
-        catch (std::exception &exc) { NSLog(@"SonyBridge: ambient poll failed: %s", exc.what()); }
+        catch (std::exception &exc) { os_log_error(OS_LOG_DEFAULT, "SonyBridge: ambient poll failed: %{public}s", exc.what()); }
         if (self->_sessionGeneration.load() != generation) {
             dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
             return;

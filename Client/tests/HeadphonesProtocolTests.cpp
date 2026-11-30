@@ -110,6 +110,8 @@ public:
 		if (message.dataType != DATA_TYPE::DATA_MDR) return static_cast<int>(length);
 
 		sentPayloads.push_back(message.payload);
+		sentSequences.push_back(message.seqNumber);
+		if (dropResponses) return static_cast<int>(length);
 		queue({}, DATA_TYPE::ACK, 1 - message.seqNumber);
 		auto response = reply ? reply(message.payload) : Buffer{};
 		if (!response.empty()) queue(response, DATA_TYPE::DATA_MDR, 0);
@@ -133,6 +135,8 @@ public:
 	SonyProtocolVersion getProtocolVersion() noexcept override { return SonyProtocolVersion::V2; }
 
 	std::vector<Buffer> sentPayloads;
+	std::vector<unsigned char> sentSequences;
+	bool dropResponses = false;
 	std::function<Buffer(const Buffer&)> reply;
 
 	bool sent(const Buffer& payload) const
@@ -178,6 +182,23 @@ void expectRecoverable(Fn&& fn, const char* message)
 
 int main()
 {
+	// A lost ACK must not advance the sequence past the protocol's one-bit domain.
+	auto flakyConnector = std::make_unique<FakeV2Connector>();
+	auto* flaky = flakyConnector.get();
+	BluetoothWrapper flakyConnection(std::move(flakyConnector));
+	flaky->dropResponses = true;
+	for (int attempt = 0; attempt < 3; ++attempt) {
+		try { flakyConnection.sendCommand(bytes({ 0x00, 0x00 })); }
+		catch (const std::exception&) {}
+	}
+	require(flaky->sentSequences == std::vector<unsigned char>({ 0, 0, 0 }),
+		"missing ACK advanced the packet sequence");
+	flaky->dropResponses = false;
+	flakyConnection.sendCommand(bytes({ 0x00, 0x00 }));
+	flakyConnection.sendCommand(bytes({ 0x00, 0x00 }));
+	require(flaky->sentSequences[3] == 0 && flaky->sentSequences[4] == 1,
+		"packet sequence did not recover after a timeout");
+
 	auto fake = std::make_unique<FakeV1Connector>();
 	auto* observed = fake.get();
 	BluetoothWrapper bluetooth(std::move(fake));
