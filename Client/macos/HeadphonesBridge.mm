@@ -289,7 +289,9 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
         return;
     }
 
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    // Drain operations belonging to the previous session before opening a new channel. Otherwise
+    // a queued old-session probe can send through the shared BluetoothWrapper after reconnect.
+    dispatch_async(_cmdQueue, ^{
     try {
         _bt->connect([address UTF8String]);
     } catch (const std::exception &exc) {
@@ -355,7 +357,8 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
         // Every method chooses its command family from the SDP-confirmed protocol version. This is
         // essential for v1: 0x22 powers off an XM4 but requests battery state on v2.
         if (!self->_initialized.load()) {
-            try { hp->initDevice(); if (current()) self->_initialized = true; } catch (std::exception &exc) {}
+            try { hp->initDevice(); if (current()) self->_initialized = true; }
+            catch (std::exception &exc) { NSLog(@"SonyBridge: initialization failed: %s", exc.what()); }
         }
         if (!current()) return;
         if (!self->_initialized.load()) {
@@ -363,7 +366,8 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
             return;
         }
         BOOL ambientRead = NO;
-        try { ambientRead = hp->requestAmbientState(); } catch (std::exception &exc) {}
+        try { ambientRead = hp->requestAmbientState(); }
+        catch (std::exception &exc) { NSLog(@"SonyBridge: ambient read failed: %s", exc.what()); }
         if (!current()) return;
         try { hp->requestBattery(); } catch (std::exception &exc) {}
         if (!current()) return;
@@ -484,7 +488,7 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
         }
         if (!self->_initialized.load()) {
             try { hp->initDevice(); if (self->_sessionGeneration.load() == generation) self->_initialized = true; }
-            catch (std::exception &exc) {}
+            catch (std::exception &exc) { NSLog(@"SonyBridge: initialization retry failed: %s", exc.what()); }
         }
         if (self->_sessionGeneration.load() != generation || !self->_initialized.load()) {
             dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
@@ -493,7 +497,8 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
         // The headphone's physical button only changes ambient/NC, so that's all we poll (keeps traffic low).
         // requestAmbientState() is protocol-aware (v2 uses 66 17, v1 uses 66 02), so this is safe on both.
         BOOL ambientRead = NO;
-        try { ambientRead = hp->requestAmbientState(); } catch (std::exception &exc) {}
+        try { ambientRead = hp->requestAmbientState(); }
+        catch (std::exception &exc) { NSLog(@"SonyBridge: ambient poll failed: %s", exc.what()); }
         if (self->_sessionGeneration.load() != generation) {
             dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
             return;

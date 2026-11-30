@@ -6,6 +6,7 @@
 #include <string>
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 
 Headphones::Headphones(BluetoothWrapper& conn) : _conn(conn)
 {
@@ -171,7 +172,9 @@ bool Headphones::_requestSingleBattery(unsigned char subType, int& levelOut, boo
 	try {
 		resp = this->_conn.sendCommandAndReadResponse(
 			{ (char)V2Command::BATTERY_GET, (char)subType }, V2Command::BATTERY_RET, subType);
-	} catch (const std::exception&) {
+	} catch (const std::exception& exc) {
+		if (subType == V2Command::BATTERY_SUB_SINGLE)
+			std::fprintf(stderr, "SonyBridge: battery read failed: %s\n", exc.what());
 		return false;
 	}
 	if (resp.size() < 4) return false;
