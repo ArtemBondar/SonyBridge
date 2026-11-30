@@ -82,14 +82,14 @@ import SwiftUI
     private func updateIcon() {
         let levels = [model.batteryLeft, model.batteryRight].filter { $0 >= 0 }
         let battery = model.hasDualBattery ? levels.min() : (model.batteryLevel >= 0 ? model.batteryLevel : nil)
-        let text = model.connected ? battery.map { "\($0)%" } ?? "–%" : ""
+        let text = model.connected ? battery.map { "\($0)" } ?? "–" : ""
         let button = statusItem.button
         button?.image = NSImage(systemSymbolName: "headphones", accessibilityDescription: "Headphones")
         button?.image?.isTemplate = true
         button?.imagePosition = .imageLeft
         button?.title = text
         button?.appearsDisabled = !model.connected
-        button?.toolTip = model.connected ? "\(model.deviceName) · Battery \(text)" : "SonyBridge · No headphones connected"
+        button?.toolTip = model.connected ? "\(model.deviceName) · Battery \(battery.map { "\($0)%" } ?? "unknown")" : "SonyBridge · No headphones connected"
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
