@@ -187,7 +187,7 @@ int main()
 	// of the checksum-protected Sony frame.
 	observed->recvPrefix = { 0x00, 0x7f };
 	headphones.initDevice();
-	headphones.requestAmbientState();
+	require(headphones.requestAmbientState(), "valid v1 ambient response was not reported");
 	headphones.requestBattery();
 	headphones.requestEqualizer();
 	headphones.requestDsee();
@@ -328,7 +328,7 @@ int main()
 	Headphones xm6(bluetoothXm6);
 	xm6.setDeviceName("WH-1000XM6");
 
-	xm6.requestAmbientState();
+	require(xm6.requestAmbientState(), "valid v2 ambient response was not reported");
 	require(observedXm6->sent(bytes({ 0x66, 0x19 })) && !observedXm6->sent(bytes({ 0x66, 0x17 })),
 		"XM6 noise control must be read via 66 19");
 	require(xm6.getAmbientSoundControl() && xm6.getAsmLevel() == 10, "XM6 67 19 reply (Ambient, level 10) was not parsed");
@@ -358,7 +358,7 @@ int main()
 	zeros.setAsmLevel(7);
 	zeros.setFocusOnVoice(false);
 	zeros.setChanges();
-	zeros.requestAmbientState();
+	require(!zeros.requestAmbientState(), "invalid ambient response was reported as successful");
 	require(zeros.getAmbientSoundControl() && zeros.getAsmLevel() == 7, "a zeroed 67 17 reply overwrote the state");
 
 	// Malformed inbound frames on the untrusted parser path must throw the recoverable type.

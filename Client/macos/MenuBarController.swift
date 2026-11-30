@@ -7,9 +7,7 @@ import AppKit
 import Combine
 import SwiftUI
 
-// Installed once from AppDelegate; reads and drives the same HeadphonesModel as the window. The icon shows the
-// playback device next to the headphones (phone, computer, or its multipoint slot number), and the headphones
-// fill in while playback is fixed to this Mac.
+// Installed once from AppDelegate; shares the model with the window.
 @objc final class MenuBarController: NSObject, NSMenuDelegate {
     private static var instance: MenuBarController?
 
@@ -81,51 +79,45 @@ import SwiftUI
         }
     }
 
-    // Phone if the name says so, computer for this Mac (or another Mac), otherwise the slot number.
-    private func playbackSymbol(for device: PairedDeviceInfo) -> String {
-        let name = device.name.lowercased()
-        if name.contains("phone") { return "iphone" }
-        if device.isThisMac || name.contains("mac") { return "laptopcomputer" }
-        return "\(device.slot).circle"
-    }
-
     private func updateIcon() {
-        let base = model.playbackPinnedToThisMac ? "headphones.circle.fill" : "headphones"
-        let device = model.playbackDevice
-        statusItem.button?.image = Self.icon(base: base, accessory: device.map(playbackSymbol(for:)))
-        statusItem.button?.appearsDisabled = !model.connected
-        if let device = device {
-            let name = device.name.isEmpty ? device.address : device.name
-            statusItem.button?.toolTip = "Playing on \(name)" + (model.playbackPinned ? " (fixed)" : "")
-        } else {
-            statusItem.button?.toolTip = model.connected ? model.deviceName : "SonyBridge"
-        }
+        let levels = [model.batteryLeft, model.batteryRight].filter { $0 >= 0 }
+        let battery = model.hasDualBattery ? levels.min() : (model.batteryLevel >= 0 ? model.batteryLevel : nil)
+        let text = model.connected ? battery.map { "\($0)" } ?? "–" : ""
+        let button = statusItem.button
+        button?.image = Self.batteryIcon(text: model.connected ? text : "–")
+        button?.imagePosition = .imageOnly
+        button?.title = ""
+        button?.appearsDisabled = !model.connected
+        button?.toolTip = model.connected ? "\(model.deviceName) · Battery \(battery.map { "\($0)%" } ?? "unknown")" : "SonyBridge · No headphones connected"
     }
 
-    // Draws the headphones symbol with an optional second symbol beside it, as one template image.
-    private static func icon(base: String, accessory: String?) -> NSImage? {
-        let baseConfig = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
-        let accessoryConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
-        guard let baseImage = NSImage(systemSymbolName: base, accessibilityDescription: "SonyBridge")?
-            .withSymbolConfiguration(baseConfig) else { return nil }
-        guard let accessory = accessory,
-              let accessoryImage = NSImage(systemSymbolName: accessory, accessibilityDescription: nil)?
-                .withSymbolConfiguration(accessoryConfig) else {
-            baseImage.isTemplate = true
-            return baseImage
-        }
-        let spacing: CGFloat = 2
-        let size = NSSize(width: baseImage.size.width + spacing + accessoryImage.size.width,
-                          height: max(baseImage.size.height, accessoryImage.size.height))
+    // One template image keeps the battery number within a compact headphone outline.
+    private static func batteryIcon(text: String) -> NSImage {
+        let size = NSSize(width: 24, height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
-            baseImage.draw(in: NSRect(x: 0, y: (size.height - baseImage.size.height) / 2,
-                                      width: baseImage.size.width, height: baseImage.size.height))
-            accessoryImage.draw(in: NSRect(x: baseImage.size.width + spacing, y: (size.height - accessoryImage.size.height) / 2,
-                                           width: accessoryImage.size.width, height: accessoryImage.size.height))
+            NSColor.black.setStroke()
+            NSColor.black.setFill()
+            let band = NSBezierPath()
+            band.lineWidth = 1.5
+            band.lineCapStyle = .round
+            band.move(to: NSPoint(x: 2.5, y: 6))
+            band.line(to: NSPoint(x: 2.5, y: 8.5))
+            band.curve(to: NSPoint(x: 21.5, y: 8.5),
+                       controlPoint1: NSPoint(x: 2.5, y: 19),
+                       controlPoint2: NSPoint(x: 21.5, y: 19))
+            band.line(to: NSPoint(x: 21.5, y: 6))
+            band.stroke()
+            NSBezierPath(roundedRect: NSRect(x: 1, y: 3, width: 3, height: 6), xRadius: 1.3, yRadius: 1.3).fill()
+            NSBezierPath(roundedRect: NSRect(x: 20, y: 3, width: 3, height: 6), xRadius: 1.3, yRadius: 1.3).fill()
+            let font = NSFont.monospacedDigitSystemFont(ofSize: text.count > 2 ? 6.5 : 8, weight: .semibold)
+            let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
+            let label = text as NSString
+            let labelSize = label.size(withAttributes: attributes)
+            label.draw(at: NSPoint(x: (size.width - labelSize.width) / 2, y: 2.5), withAttributes: attributes)
             return true
         }
         image.isTemplate = true
-        image.accessibilityDescription = "SonyBridge"
+        image.accessibilityDescription = text == "–" ? "Headphones, battery unknown" : "Headphones, battery \(text) percent"
         return image
     }
 

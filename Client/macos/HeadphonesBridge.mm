@@ -282,8 +282,8 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
     _initialized = false;
 }
 
-- (void)refreshStatusWithCompletion:(void (^)(void))completion {
-    if (!_hp || !self.connected) { completion(); return; }
+- (void)refreshStatusWithCompletion:(void (^)(BOOL))completion {
+    if (!_hp || !self.connected) { completion(NO); return; }
     auto hp = _hp;
     dispatch_async(_cmdQueue, ^{
         // Every method chooses its command family from the SDP-confirmed protocol version. This is
@@ -291,18 +291,19 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
         if (!self->_initialized.load()) {
             try { hp->initDevice(); self->_initialized = true; } catch (std::exception &exc) {}
         }
-        try { hp->requestAmbientState(); } catch (std::exception &exc) {}
+        BOOL ambientRead = NO;
+        try { ambientRead = hp->requestAmbientState(); } catch (std::exception &exc) {}
         try { hp->requestBattery(); } catch (std::exception &exc) {}
         try { hp->requestEqualizer(); } catch (std::exception &exc) {}
         try { hp->requestDsee(); } catch (std::exception &exc) {}
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(); });
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(ambientRead); });
 
         // ...then the optional-feature probes and the multipoint discovery (its general-settings slot search),
         // which can each take a couple seconds to time out on a device that doesn't support them. Update the
         // UI again once they've settled. requestMultipoint() is a no-op on v1.
         try { hp->probeCapabilities(); } catch (std::exception &exc) {}
         try { hp->requestMultipoint(); } catch (std::exception &exc) {}
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(); });
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
     });
 }
 
@@ -390,20 +391,21 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
     } completion:completion];
 }
 
-- (void)refreshDynamicWithCompletion:(void (^)(void))completion {
-    if (!_hp || !self.connected) { completion(); return; }
+- (void)refreshDynamicWithCompletion:(void (^)(BOOL))completion {
+    if (!_hp || !self.connected) { completion(NO); return; }
     auto hp = _hp;
     BOOL isV2 = _bt->getProtocolVersion() == SonyProtocolVersion::V2;
     dispatch_async(_cmdQueue, ^{
         // The headphone's physical button only changes ambient/NC, so that's all we poll (keeps traffic low).
         // requestAmbientState() is protocol-aware (v2 uses 66 17, v1 uses 66 02), so this is safe on both.
-        try { hp->requestAmbientState(); } catch (std::exception &exc) {}
+        BOOL ambientRead = NO;
+        try { ambientRead = hp->requestAmbientState(); } catch (std::exception &exc) {}
         // Battery drains, earbuds get docked and the case charges them, so re-read it too - but only
         // every Nth poll, since it costs up to three inquiries on TWS. v2 only: 0x22 is POWER_OFF on v1.
         if (isV2 && self->_dynamicTick++ % kBatteryPollEveryNTicks == 0) {
             try { hp->requestBattery(); } catch (std::exception &exc) {}
         }
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(); });
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(ambientRead); });
     });
 }
 

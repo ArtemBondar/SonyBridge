@@ -6,6 +6,8 @@
 import Foundation
 import Combine
 
+private let lastAmbientModeKey = "LastAmbientMode"
+
 private let keepSpeakToChatOffKey = "KeepSpeakToChatOffOnConnect"
 
 struct PairedDeviceInfo: Identifiable, Equatable {
@@ -32,7 +34,8 @@ final class HeadphonesModel: ObservableObject {
     @Published var supportsVpt = false
     @Published var maxAmbientLevel = 20
 
-    @Published var mode: SHCAmbientMode = .off
+    @Published var mode: SHCAmbientMode = SHCAmbientMode(rawValue: UserDefaults.standard.integer(forKey: lastAmbientModeKey)) ?? .off
+    private var confirmedMode: SHCAmbientMode = SHCAmbientMode(rawValue: UserDefaults.standard.integer(forKey: lastAmbientModeKey)) ?? .off
     @Published var ambientLevel = 10
     @Published var focusOnVoice = false
     @Published var focusOnVoiceAvailable = false
@@ -116,6 +119,7 @@ final class HeadphonesModel: ObservableObject {
                 if ok {
                     self.s2cAutoDisablePending = true
                     self.syncFromBridge()
+                    self.syncBatteryFromBridge()
                     self.startWatchingConnection()
                     self.refreshStatus()
                     self.startDynamicPolling()
@@ -127,7 +131,8 @@ final class HeadphonesModel: ObservableObject {
     }
 
     func refreshStatus() {
-        bridge.refreshStatus {
+        bridge.refreshStatus { ambientRead in
+            if ambientRead && !self.pushInFlight { self.syncAmbientFromBridge() }
             self.syncBatteryFromBridge()
             self.eqPreset = self.bridge.eqPreset
             self.supportsEqualizer = self.bridge.supportsEqualizer
@@ -259,13 +264,11 @@ final class HeadphonesModel: ObservableObject {
             if tick % 5 == 0 && self.hasPairedDevices && !self.multipointBusy && !self.refreshingMultipoint {
                 self.bridge.refreshMultipoint { self.syncMultipointFromBridge() }
             }
-            self.bridge.refreshDynamic {
+            self.bridge.refreshDynamic { ambientRead in
                 // Only publish what refreshDynamic actually re-read: ambient/NC state and the battery.
                 // EQ and DSEE aren't re-read on this path - they'd come straight back from the C++ cache,
                 // so a failed write would snap back two seconds later and an EQ drag would fight the timer.
-                self.assignIfChanged(\.mode, self.bridge.mode)
-                let level = self.bridge.ambientLevel
-                if level > 0 { self.assignIfChanged(\.ambientLevel, level) }
+                if ambientRead && !self.pushInFlight { self.syncAmbientFromBridge() }
                 self.syncBatteryFromBridge()
             }
         }
@@ -402,6 +405,10 @@ final class HeadphonesModel: ObservableObject {
         pushInFlight = true
         bridge.applyMode(sent.mode, level: sent.level, focusVoice: sent.focusVoice) { ok, error in
             self.pushInFlight = false
+            if ok {
+                self.confirmedMode = sent.mode
+                UserDefaults.standard.set(sent.mode.rawValue, forKey: lastAmbientModeKey)
+            }
             if let pending = self.pendingPush {
                 self.pendingPush = nil
                 if pending != sent {
@@ -409,10 +416,11 @@ final class HeadphonesModel: ObservableObject {
                     return
                 }
             }
-            // Sync either way: on failure the bridge has rolled the pending change back, so this shows
-            // what the headphones are actually set to instead of leaving the UI lying.
-            self.syncFromBridge()
-            if !ok, let error = error { self.errorMessage = error }
+            self.assignIfChanged(\.focusOnVoiceAvailable, self.bridge.focusOnVoiceAvailable)
+            if !ok {
+                self.mode = self.confirmedMode
+                if let error = error { self.errorMessage = error }
+            }
         }
     }
 
@@ -425,7 +433,13 @@ final class HeadphonesModel: ObservableObject {
         assignIfChanged(\.supportsEqualizer, bridge.supportsEqualizer)
         assignIfChanged(\.supportsDsee, bridge.supportsDsee)
         assignIfChanged(\.maxAmbientLevel, bridge.maxAmbientLevel)
-        assignIfChanged(\.mode, bridge.mode)
+        assignIfChanged(\.focusOnVoiceAvailable, bridge.focusOnVoiceAvailable)
+    }
+
+    private func syncAmbientFromBridge() {
+        confirmedMode = bridge.mode
+        UserDefaults.standard.set(confirmedMode.rawValue, forKey: lastAmbientModeKey)
+        assignIfChanged(\.mode, confirmedMode)
         let level = bridge.ambientLevel
         if level > 0 { assignIfChanged(\.ambientLevel, level) }
         assignIfChanged(\.focusOnVoice, bridge.focusOnVoice)
