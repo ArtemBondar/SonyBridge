@@ -385,6 +385,23 @@ int main()
 		"stale cached battery subtype did not fall back");
 	require(earbuds.preferredDualBatterySubtype() == V2Command::BATTERY_SUB_DUAL, "successful fallback was not remembered");
 
+	// WH-1000XM5 uses the seven-byte v2 NC/ambient control layout.
+	auto fakeXm5 = std::make_unique<FakeV2Connector>();
+	auto* observedXm5 = fakeXm5.get();
+	BluetoothWrapper xm5Connection(std::move(fakeXm5));
+	Headphones xm5(xm5Connection);
+	xm5.setDeviceName("WH-1000XM5");
+	xm5.setAmbientSoundControl(true);
+	xm5.setAsmLevel(10);
+	xm5.setFocusOnVoice(false);
+	xm5.setChanges();
+	require(observedXm5->sent(bytes({ 0x68, 0x17, 0x01, 0x01, 0x01, 0x00, 0x0a })),
+		"XM5 ambient command has incorrect fields");
+	xm5.setAsmLevel(0);
+	xm5.setChanges();
+	require(observedXm5->sent(bytes({ 0x68, 0x17, 0x01, 0x01, 0x00, 0x00, 0x01 })),
+		"XM5 noise-cancelling command has incorrect fields");
+
 	// Malformed inbound frames on the untrusted parser path must throw the recoverable type.
 	// 61 (0x3D) is the escape sentry; a lone one at buffer end and one followed by a
 	// non-escapable byte are the two unescape rejection paths.

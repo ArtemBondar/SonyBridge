@@ -63,7 +63,8 @@ int MacOSBluetoothConnector::send(char* buf, size_t length)
         channel = (__bridge IOBluetoothRFCOMMChannel*)rfcommchannel;
     }
     if (channel == nil) throw RecoverableException("Bluetooth connection is closed", false);
-    [channel writeSync:(void*)buf length:length];
+    IOReturn result = [channel writeSync:(void*)buf length:length];
+    if (result != kIOReturnSuccess) throw RecoverableException("Bluetooth write failed", false);
     return (int)length;
 }
 

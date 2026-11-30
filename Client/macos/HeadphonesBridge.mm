@@ -45,6 +45,7 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name);
     NSString *_deviceName;
     NSString *_deviceMac;
     std::atomic_bool _initialized;
+    std::atomic_uint64_t _sessionGeneration;
     // Only touched inside blocks on _cmdQueue, which is serial.
     unsigned _dynamicTick;
     // All device I/O runs on this serial queue. Bluetooth commands are stateful, and serializing reads with
@@ -57,6 +58,7 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name);
     if ((self = [super init])) {
         _bt = std::make_unique<BluetoothWrapper>(std::make_unique<MacOSBluetoothConnector>());
         _initialized = false;
+        _sessionGeneration = 0;
         _cmdQueue = dispatch_queue_create("com.sonybridge.commands", DISPATCH_QUEUE_SERIAL);
         _connectNotification = [IOBluetoothDevice registerForConnectNotifications:self selector:@selector(bluetoothDeviceConnected:device:)];
     }
@@ -287,33 +289,40 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
         return;
     }
 
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     try {
         _bt->connect([address UTF8String]);
     } catch (const std::exception &exc) {
         NSString *message = @(exc.what());
         NSLog(@"SonyBridge: Bluetooth connection failed: %@", message);
-        completion(NO, message);
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, message); });
         return;
     }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self finishConnectingDevice:device deadline:[NSDate dateWithTimeIntervalSinceNow:8] completion:completion];
+    });
+    });
+}
 
-    // A real RFCOMM open (SDP + link setup, sometimes with encryption renegotiation) can take a few
-    // seconds; pump the run loop until it lands or we give up.
-    int timeout = 80;
-    while (!_bt->isConnected() && timeout >= 0) {
-        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
-        timeout--;
-    }
-
+- (void)finishConnectingDevice:(IOBluetoothDevice *)device deadline:(NSDate *)deadline completion:(void (^)(BOOL, NSString * _Nullable))completion {
     if (!_bt->isConnected()) {
-        _bt->disconnect();
-        NSLog(@"SonyBridge: Bluetooth control channel timed out");
-        completion(NO, @"Connection timed out.");
+        if ([deadline timeIntervalSinceNow] > 0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self finishConnectingDevice:device deadline:deadline completion:completion];
+            });
+        } else {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                self->_bt->disconnect();
+                dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, @"Connection timed out."); });
+            });
+        }
         return;
     }
 
     _deviceName = [device nameOrAddress];
     _deviceMac = [device addressString];
     _hp = std::make_shared<Headphones>(*_bt);
+    ++_sessionGeneration;
     // Lets requestBattery() probe the per-earbud layout first on TWS models (WF-*/LinkBuds).
     _hp->setDeviceName(_deviceName ? [_deviceName UTF8String] : "");
     NSString *batteryKey = [@"SonyBatterySubtype." stringByAppendingString:SHCNormalizedAddress(_deviceMac)];
@@ -327,6 +336,7 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
 }
 
 - (void)disconnect {
+    ++_sessionGeneration;
     if (_bt) _bt->disconnect();
     _hp.reset();
     _deviceName = nil;
@@ -337,32 +347,45 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
 - (void)refreshStatusWithCompletion:(void (^)(BOOL))completion {
     if (!_hp || !self.connected) { completion(NO); return; }
     auto hp = _hp;
+    const auto generation = _sessionGeneration.load();
     NSString *address = [_deviceMac copy];
     dispatch_async(_cmdQueue, ^{
+        auto current = [&] { return self->_sessionGeneration.load() == generation; };
+        if (!current()) return;
         // Every method chooses its command family from the SDP-confirmed protocol version. This is
         // essential for v1: 0x22 powers off an XM4 but requests battery state on v2.
         if (!self->_initialized.load()) {
-            try { hp->initDevice(); self->_initialized = true; } catch (std::exception &exc) {}
+            try { hp->initDevice(); if (current()) self->_initialized = true; } catch (std::exception &exc) {}
+        }
+        if (!current()) return;
+        if (!self->_initialized.load()) {
+            NSLog(@"SonyBridge: initialization failed; will retry on the next refresh");
+            return;
         }
         BOOL ambientRead = NO;
         try { ambientRead = hp->requestAmbientState(); } catch (std::exception &exc) {}
+        if (!current()) return;
         try { hp->requestBattery(); } catch (std::exception &exc) {}
+        if (!current()) return;
         if (!hp->hasBattery()) NSLog(@"SonyBridge: headset did not provide a battery reading during initial refresh");
         if (hp->preferredDualBatterySubtype() >= 0) {
             NSString *key = [@"SonyBatterySubtype." stringByAppendingString:SHCNormalizedAddress(address ?: @"")];
             [[NSUserDefaults standardUserDefaults] setInteger:hp->preferredDualBatterySubtype() forKey:key];
         }
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(ambientRead); });
+        dispatch_async(dispatch_get_main_queue(), ^{ if (self->_sessionGeneration.load() == generation) completion(ambientRead); });
         try { hp->requestEqualizer(); } catch (std::exception &exc) {}
+        if (!current()) return;
         try { hp->requestDsee(); } catch (std::exception &exc) {}
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+        if (!current()) return;
+        dispatch_async(dispatch_get_main_queue(), ^{ if (self->_sessionGeneration.load() == generation) completion(NO); });
 
         // ...then the optional-feature probes and the multipoint discovery (its general-settings slot search),
         // which can each take a couple seconds to time out on a device that doesn't support them. Update the
         // UI again once they've settled. requestMultipoint() is a no-op on v1.
         try { hp->probeCapabilities(); } catch (std::exception &exc) {}
+        if (!current()) return;
         try { hp->requestMultipoint(); } catch (std::exception &exc) {}
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+        dispatch_async(dispatch_get_main_queue(), ^{ if (self->_sessionGeneration.load() == generation) completion(NO); });
     });
 }
 
@@ -453,11 +476,28 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
 - (void)refreshDynamicWithCompletion:(void (^)(BOOL))completion {
     if (!_hp || !self.connected) { completion(NO); return; }
     auto hp = _hp;
+    const auto generation = _sessionGeneration.load();
     dispatch_async(_cmdQueue, ^{
+        if (self->_sessionGeneration.load() != generation) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+            return;
+        }
+        if (!self->_initialized.load()) {
+            try { hp->initDevice(); if (self->_sessionGeneration.load() == generation) self->_initialized = true; }
+            catch (std::exception &exc) {}
+        }
+        if (self->_sessionGeneration.load() != generation || !self->_initialized.load()) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+            return;
+        }
         // The headphone's physical button only changes ambient/NC, so that's all we poll (keeps traffic low).
         // requestAmbientState() is protocol-aware (v2 uses 66 17, v1 uses 66 02), so this is safe on both.
         BOOL ambientRead = NO;
         try { ambientRead = hp->requestAmbientState(); } catch (std::exception &exc) {}
+        if (self->_sessionGeneration.load() != generation) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+            return;
+        }
         // Retry missing readings promptly, then poll at the normal interval. requestBattery chooses
         // the protocol-specific command, including the safe v1 battery inquiry.
         if (!hp->hasBattery() || self->_dynamicTick++ % kBatteryPollEveryNTicks == 0) {
