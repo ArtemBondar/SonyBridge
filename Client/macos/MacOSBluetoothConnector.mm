@@ -73,9 +73,6 @@ void MacOSBluetoothConnector::connectToMac(MacOSBluetoothConnector* macOSBluetoo
 {
     // get device
     IOBluetoothDevice *device = (__bridge IOBluetoothDevice *)macOSBluetoothConnector->rfcommDevice;
-    // create new channel
-    IOBluetoothRFCOMMChannel *channel = [[IOBluetoothRFCOMMChannel alloc] init];
-
     // try the v1 service UUID first, then fall back to the v2 (newer-generation) UUID.
     IOBluetoothSDPUUID *sppServiceUUIDV1 = [IOBluetoothSDPUUID uuidWithBytes:(void*)SERVICE_UUID_IN_BYTES length: 16];
     IOBluetoothSDPServiceRecord *sppServiceRecord = [device getServiceRecordForUUID:sppServiceUUIDV1];
@@ -115,23 +112,30 @@ void MacOSBluetoothConnector::connectToMac(MacOSBluetoothConnector* macOSBluetoo
     // setup delegate
     AsyncCommDelegate* asyncCommDelegate = [[AsyncCommDelegate alloc] init];
     asyncCommDelegate->delegateCPP = macOSBluetoothConnector;
-    // try to open channel
+    // The async channel's callbacks need a running run loop. This worker parks below, so
+    // create and publish the channel on the main run loop before allowing it to deliver callbacks.
     macOSBluetoothConnector->running = true;
-    IOReturn openResult = [device openRFCOMMChannelAsync:&channel withChannelID:rfcommChannelID delegate:asyncCommDelegate];
+    __block IOReturn openResult = kIOReturnError;
+    __block bool closedDuringOpen = false;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        IOBluetoothRFCOMMChannel *channel = nil;
+        openResult = [device openRFCOMMChannelAsync:&channel withChannelID:rfcommChannelID delegate:asyncCommDelegate];
+        // A synchronous close callback must not be overwritten by a stale channel publication.
+        closedDuringOpen = !macOSBluetoothConnector->running;
+        if (openResult == kIOReturnSuccess && !closedDuringOpen) {
+            std::lock_guard<std::mutex> g(macOSBluetoothConnector->channelMtx);
+            macOSBluetoothConnector->rfcommchannel = (void*)CFBridgingRetain(channel);
+        }
+    });
 #ifdef SHC_DEBUG_PROTOCOL
     fprintf(stderr, "[connect] openRFCOMMChannelAsync -> 0x%x\n", openResult);
 #endif
-    if ( openResult != kIOReturnSuccess ) {
+    if (openResult != kIOReturnSuccess || closedDuringOpen) {
         macOSBluetoothConnector->running = false;
         RecoverableException exc = RecoverableException("Could not open the rfcomm.", false);
         std::exception_ptr excPtr = std::make_exception_ptr(exc);
         connectPromise.set_exception(excPtr);
         return;
-    }
-    // store the channel
-    {
-        std::lock_guard<std::mutex> g(macOSBluetoothConnector->channelMtx);
-        macOSBluetoothConnector->rfcommchannel = (void*)CFBridgingRetain(channel);
     }
     macOSBluetoothConnector->protocolVersion = protocolVersion;
 
@@ -140,8 +144,8 @@ void MacOSBluetoothConnector::connectToMac(MacOSBluetoothConnector* macOSBluetoo
 
     // Park until disconnect. Every delegate callback (data and channel-closed) is delivered on
     // the main thread's run loop — this thread's run loop has no sources, so there is nothing
-    // to pump here. This frame's `channel` reference keeps the RFCOMM channel alive for the
-    // whole connection; the wait returns exactly once, when a running=false setter notifies.
+    // to pump here. The retained rfcommchannel keeps the channel alive for the connection;
+    // the wait returns exactly once, when a running=false setter notifies.
     // Setters must store running=false while holding disconnectionMutex (see disconnect()),
     // or a notify landing between this predicate check and the block would be lost forever.
     std::unique_lock<std::mutex> lk(macOSBluetoothConnector->disconnectionMutex);
