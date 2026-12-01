@@ -4,8 +4,10 @@
 //
 
 #import "HeadphonesBridge.h"
+#import "DiagnosticLogging.h"
 #import <IOBluetoothUI/IOBluetoothUI.h>
 #import <IOBluetooth/IOBluetooth.h>
+#import <os/log.h>
 
 #include <atomic>
 #include <memory>
@@ -35,6 +37,7 @@ static const unsigned kBatteryPollEveryNTicks = 15;
 static NSString *SHCNormalizedAddress(NSString *address) {
     return [[address uppercaseString] stringByReplacingOccurrencesOfString:@"-" withString:@":"];
 }
+static BOOL SHCLooksLikeSonyHeadset(NSString *name);
 
 @implementation HeadphonesBridge {
     std::unique_ptr<BluetoothWrapper> _bt;
@@ -44,20 +47,44 @@ static NSString *SHCNormalizedAddress(NSString *address) {
     NSString *_deviceName;
     NSString *_deviceMac;
     std::atomic_bool _initialized;
+    std::atomic_uint64_t _sessionGeneration;
     // Only touched inside blocks on _cmdQueue, which is serial.
     unsigned _dynamicTick;
+    // A failed initial handshake defers the full refresh until a dynamic poll reconnects it.
+    // Both fields are confined to _cmdQueue.
+    void (^_deferredStatusCompletion)(BOOL);
+    uint64_t _deferredStatusGeneration;
     // All device I/O runs on this serial queue. Bluetooth commands are stateful, and serializing reads with
     // writes also prevents a slow capability probe from racing a user action or dynamic refresh.
     dispatch_queue_t _cmdQueue;
+    dispatch_group_t _cleanupGroup;
+    IOBluetoothUserNotification *_connectNotification;
 }
+
++ (BOOL)extendedDiagnosticsEnabled { return SHCDiagnosticsEnabled(); }
 
 - (instancetype)init {
     if ((self = [super init])) {
         _bt = std::make_unique<BluetoothWrapper>(std::make_unique<MacOSBluetoothConnector>());
         _initialized = false;
+        _sessionGeneration = 0;
         _cmdQueue = dispatch_queue_create("com.sonybridge.commands", DISPATCH_QUEUE_SERIAL);
+        _cleanupGroup = dispatch_group_create();
+        _connectNotification = [IOBluetoothDevice registerForConnectNotifications:self selector:@selector(bluetoothDeviceConnected:device:)];
     }
     return self;
+}
+
+- (void)bluetoothDeviceConnected:(IOBluetoothUserNotification *)notification device:(IOBluetoothDevice *)device {
+    NSString *lastAddress = [[NSUserDefaults standardUserDefaults] stringForKey:@"LastSonyHeadphoneAddress"];
+    BOOL knownDevice = lastAddress && [SHCNormalizedAddress(device.addressString ?: @"") isEqualToString:SHCNormalizedAddress(lastAddress)];
+    if (!knownDevice && !SHCLooksLikeSonyHeadset(device.name)) return;
+    NSString *address = device.addressString;
+    if (address) dispatch_async(dispatch_get_main_queue(), ^{ if (self.deviceConnectedHandler) self.deviceConnectedHandler(address); });
+}
+
+- (void)dealloc {
+    [_connectNotification unregister];
 }
 
 - (BOOL)connected {
@@ -234,6 +261,36 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
         return;
     }
 
+    [self connectDevice:device completion:completion];
+}
+
+- (void)autoConnectWithCompletion:(void (^)(BOOL, NSString * _Nullable))completion {
+    NSString *lastAddress = [[NSUserDefaults standardUserDefaults] stringForKey:@"LastSonyHeadphoneAddress"];
+    IOBluetoothDevice *candidate = nil;
+    IOBluetoothDevice *lastDevice = nil;
+    IOBluetoothDevice *soleSony = nil;
+    NSUInteger sonyCount = 0;
+    for (IOBluetoothDevice *device in [IOBluetoothDevice pairedDevices]) {
+        if (lastAddress && [SHCNormalizedAddress([device addressString] ?: @"") isEqualToString:SHCNormalizedAddress(lastAddress)]) {
+            lastDevice = device;
+            if ([device isConnected]) { candidate = device; break; }
+        }
+        if (!candidate && [device isConnected] && SHCLooksLikeSonyHeadset([device name])) candidate = device;
+        if (SHCLooksLikeSonyHeadset([device name])) { soleSony = device; sonyCount++; }
+    }
+    if (!candidate) candidate = lastDevice ?: (sonyCount == 1 ? soleSony : nil);
+    if (!candidate) { completion(NO, nil); return; }
+    [self connectDevice:candidate completion:completion];
+}
+
+- (void)autoConnectToAddress:(NSString *)address completion:(void (^)(BOOL, NSString * _Nullable))completion {
+    IOBluetoothDevice *device = [IOBluetoothDevice deviceWithAddressString:address];
+    if (!device) { completion(NO, @"Bluetooth device is no longer available."); return; }
+    [self connectDevice:device completion:completion];
+}
+
+- (void)connectDevice:(IOBluetoothDevice *)device completion:(void (^)(BOOL, NSString * _Nullable))completion {
+
     // A device without an address string would hand std::string a null char* below (undefined
     // behaviour); getConnectedDevices() applies the same guard.
     NSString *address = [device addressString];
@@ -242,68 +299,137 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
         return;
     }
 
+    // Drain operations belonging to the previous session before opening a new channel. Otherwise
+    // a queued old-session probe can send through the shared BluetoothWrapper after reconnect.
+    dispatch_async(_cmdQueue, ^{
+    // Do not start a new connection until asynchronous teardown has finished.
+    dispatch_group_wait(self->_cleanupGroup, DISPATCH_TIME_FOREVER);
     try {
         _bt->connect([address UTF8String]);
-    } catch (RecoverableException &exc) {
-        completion(NO, @(exc.what()));
+    } catch (const std::exception &exc) {
+        NSString *message = @(exc.what());
+        NSLog(@"SonyBridge: Bluetooth connection failed: %@", message);
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, message); });
         return;
     }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self finishConnectingDevice:device deadline:[NSDate dateWithTimeIntervalSinceNow:8] completion:completion];
+    });
+    });
+}
 
-    // A real RFCOMM open (SDP + link setup, sometimes with encryption renegotiation) can take a few
-    // seconds; pump the run loop until it lands or we give up.
-    int timeout = 80;
-    while (!_bt->isConnected() && timeout >= 0) {
-        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
-        timeout--;
-    }
-
+- (void)finishConnectingDevice:(IOBluetoothDevice *)device deadline:(NSDate *)deadline completion:(void (^)(BOOL, NSString * _Nullable))completion {
     if (!_bt->isConnected()) {
-        _bt->disconnect();
-        completion(NO, @"Connection timed out.");
+        if ([deadline timeIntervalSinceNow] > 0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self finishConnectingDevice:device deadline:deadline completion:completion];
+            });
+        } else {
+            self->_bt->reportOpenTimeout();
+            SHC_DIAGNOSTIC(@"SonyBridge: RFCOMM channel did not become open within 8000 ms; cleaning up");
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                self->_bt->disconnect();
+                dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, @"Connection timed out."); });
+            });
+        }
         return;
     }
 
     _deviceName = [device nameOrAddress];
     _deviceMac = [device addressString];
     _hp = std::make_shared<Headphones>(*_bt);
+    auto generation = ++_sessionGeneration;
+    SHC_DIAGNOSTIC(@"SonyBridge: session=%llu connected protocol=%s", (unsigned long long)generation, _bt->getProtocolVersion() == SonyProtocolVersion::V2 ? "V2" : "V1");
     // Lets requestBattery() probe the per-earbud layout first on TWS models (WF-*/LinkBuds).
     _hp->setDeviceName(_deviceName ? [_deviceName UTF8String] : "");
+    NSString *batteryKey = [@"SonyBatterySubtype." stringByAppendingString:SHCNormalizedAddress(_deviceMac)];
+    NSNumber *batterySubtype = [[NSUserDefaults standardUserDefaults] objectForKey:batteryKey];
+    if (batterySubtype) _hp->setPreferredDualBatterySubtype(batterySubtype.intValue);
     // A link the headset dropped on its own never went through -disconnect, so reset here: every new
     // Headphones needs the init handshake (its reply also gates the multipoint reads).
     _initialized = false;
+    [[NSUserDefaults standardUserDefaults] setObject:_deviceMac forKey:@"LastSonyHeadphoneAddress"];
     completion(YES, nil);
 }
 
 - (void)disconnect {
-    if (_bt) _bt->disconnect();
+    auto generation = _sessionGeneration.load();
+    SHC_DIAGNOSTIC(@"SonyBridge: session=%llu disconnect requested", (unsigned long long)generation);
+    ++_sessionGeneration;
+    dispatch_async(_cmdQueue, ^{
+        if (self->_deferredStatusGeneration != self->_sessionGeneration.load()) {
+            self->_deferredStatusCompletion = nil;
+        }
+    });
     _hp.reset();
     _deviceName = nil;
     _deviceMac = nil;
     _initialized = false;
+    if (_bt) {
+        dispatch_group_enter(_cleanupGroup);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            self->_bt->disconnect();
+            dispatch_group_leave(self->_cleanupGroup);
+        });
+    }
 }
 
 - (void)refreshStatusWithCompletion:(void (^)(BOOL))completion {
     if (!_hp || !self.connected) { completion(NO); return; }
     auto hp = _hp;
+    const auto generation = _sessionGeneration.load();
+    NSString *address = [_deviceMac copy];
     dispatch_async(_cmdQueue, ^{
+        auto current = [&] { return self->_sessionGeneration.load() == generation; };
+        if (!current()) return;
         // Every method chooses its command family from the SDP-confirmed protocol version. This is
         // essential for v1: 0x22 powers off an XM4 but requests battery state on v2.
         if (!self->_initialized.load()) {
-            try { hp->initDevice(); self->_initialized = true; } catch (std::exception &exc) {}
+            auto started = std::chrono::steady_clock::now();
+            SHC_DIAGNOSTIC(@"SonyBridge: session=%llu initialization started", (unsigned long long)generation);
+            try {
+                SHCOperationScope operation("initDevice"); hp->initDevice();
+                if (current()) self->_initialized = true;
+                SHC_DIAGNOSTIC(@"SonyBridge: session=%llu initialization completed elapsed_ms=%lld current=%d", (unsigned long long)generation, (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count(), current());
+            } catch (std::exception &exc) {
+                SHC_DIAGNOSTIC(@"SonyBridge: session=%llu initialization failed elapsed_ms=%lld", (unsigned long long)generation, (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
+                os_log_error(OS_LOG_DEFAULT, "SonyBridge: initialization failed: %{public}s", exc.what());
+            }
         }
+        if (!current()) return;
+        if (!self->_initialized.load()) {
+            NSLog(@"SonyBridge: initialization failed; will retry on the next refresh");
+            self->_deferredStatusGeneration = generation;
+            self->_deferredStatusCompletion = [completion copy];
+            return;
+        }
+        // An explicit full refresh may have succeeded before the dynamic retry.
+        self->_deferredStatusCompletion = nil;
         BOOL ambientRead = NO;
-        try { ambientRead = hp->requestAmbientState(); } catch (std::exception &exc) {}
-        try { hp->requestBattery(); } catch (std::exception &exc) {}
-        try { hp->requestEqualizer(); } catch (std::exception &exc) {}
-        try { hp->requestDsee(); } catch (std::exception &exc) {}
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(ambientRead); });
+        try { SHCOperationScope operation("requestAmbientState"); ambientRead = hp->requestAmbientState(); }
+        catch (std::exception &exc) { os_log_error(OS_LOG_DEFAULT, "SonyBridge: ambient read failed: %{public}s", exc.what()); }
+        if (!current()) return;
+        try { SHCOperationScope operation("requestBattery"); hp->requestBattery(); } catch (std::exception &exc) {}
+        if (!current()) return;
+        if (!hp->hasBattery()) NSLog(@"SonyBridge: headset did not provide a battery reading during initial refresh");
+        if (hp->preferredDualBatterySubtype() >= 0) {
+            NSString *key = [@"SonyBatterySubtype." stringByAppendingString:SHCNormalizedAddress(address ?: @"")];
+            [[NSUserDefaults standardUserDefaults] setInteger:hp->preferredDualBatterySubtype() forKey:key];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ if (self->_sessionGeneration.load() == generation) completion(ambientRead); });
+        try { SHCOperationScope operation("requestEqualizer"); hp->requestEqualizer(); } catch (std::exception &exc) {}
+        if (!current()) return;
+        try { SHCOperationScope operation("requestDsee"); hp->requestDsee(); } catch (std::exception &exc) {}
+        if (!current()) return;
+        dispatch_async(dispatch_get_main_queue(), ^{ if (self->_sessionGeneration.load() == generation) completion(NO); });
 
         // ...then the optional-feature probes and the multipoint discovery (its general-settings slot search),
         // which can each take a couple seconds to time out on a device that doesn't support them. Update the
         // UI again once they've settled. requestMultipoint() is a no-op on v1.
-        try { hp->probeCapabilities(); } catch (std::exception &exc) {}
-        try { hp->requestMultipoint(); } catch (std::exception &exc) {}
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+        try { SHCOperationScope operation("probeCapabilities"); hp->probeCapabilities(); } catch (std::exception &exc) {}
+        if (!current()) return;
+        try { SHCOperationScope operation("requestMultipoint"); hp->requestMultipoint(); } catch (std::exception &exc) {}
+        dispatch_async(dispatch_get_main_queue(), ^{ if (self->_sessionGeneration.load() == generation) completion(NO); });
     });
 }
 
@@ -315,7 +441,7 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
     }
     auto hp = _hp;
     dispatch_async(_cmdQueue, ^{
-        try { hp->requestMultipoint(); } catch (std::exception &exc) {}
+        try { SHCOperationScope operation("requestMultipoint"); hp->requestMultipoint(); } catch (std::exception &exc) {}
         dispatch_async(dispatch_get_main_queue(), ^{ completion(); });
     });
 }
@@ -340,11 +466,12 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
     dispatch_async(_cmdQueue, ^{
         NSString *error = nil;
         try {
+            SHCOperationScope operation("multipointWrite");
             error = SHCSourceSwitchError(write(hp.get()));
         } catch (std::exception &exc) {
             error = @(exc.what());
         }
-        try { hp->requestMultipoint(); } catch (std::exception &exc) {}
+        try { SHCOperationScope operation("requestMultipoint"); hp->requestMultipoint(); } catch (std::exception &exc) {}
         dispatch_async(dispatch_get_main_queue(), ^{ completion(error == nil, error); });
     });
 }
@@ -394,16 +521,51 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
 - (void)refreshDynamicWithCompletion:(void (^)(BOOL))completion {
     if (!_hp || !self.connected) { completion(NO); return; }
     auto hp = _hp;
-    BOOL isV2 = _bt->getProtocolVersion() == SonyProtocolVersion::V2;
+    const auto generation = _sessionGeneration.load();
     dispatch_async(_cmdQueue, ^{
+        if (self->_sessionGeneration.load() != generation) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+            return;
+        }
+        if (!self->_initialized.load()) {
+            auto started = std::chrono::steady_clock::now();
+            SHC_DIAGNOSTIC(@"SonyBridge: session=%llu initialization retry started", (unsigned long long)generation);
+            try {
+                SHCOperationScope operation("initDevice"); hp->initDevice();
+                bool current = self->_sessionGeneration.load() == generation;
+                if (current) self->_initialized = true;
+                SHC_DIAGNOSTIC(@"SonyBridge: session=%llu initialization retry completed elapsed_ms=%lld current=%d", (unsigned long long)generation, (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count(), current);
+            } catch (std::exception &exc) {
+                SHC_DIAGNOSTIC(@"SonyBridge: session=%llu initialization retry failed elapsed_ms=%lld", (unsigned long long)generation, (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
+                os_log_error(OS_LOG_DEFAULT, "SonyBridge: initialization retry failed: %{public}s", exc.what());
+            }
+        }
+        if (self->_sessionGeneration.load() != generation || !self->_initialized.load()) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+            return;
+        }
+        if (self->_deferredStatusCompletion && self->_deferredStatusGeneration == generation) {
+            void (^deferredCompletion)(BOOL) = self->_deferredStatusCompletion;
+            self->_deferredStatusCompletion = nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->_sessionGeneration.load() == generation) {
+                    [self refreshStatusWithCompletion:deferredCompletion];
+                }
+            });
+        }
         // The headphone's physical button only changes ambient/NC, so that's all we poll (keeps traffic low).
         // requestAmbientState() is protocol-aware (v2 uses 66 17, v1 uses 66 02), so this is safe on both.
         BOOL ambientRead = NO;
-        try { ambientRead = hp->requestAmbientState(); } catch (std::exception &exc) {}
-        // Battery drains, earbuds get docked and the case charges them, so re-read it too - but only
-        // every Nth poll, since it costs up to three inquiries on TWS. v2 only: 0x22 is POWER_OFF on v1.
-        if (isV2 && self->_dynamicTick++ % kBatteryPollEveryNTicks == 0) {
-            try { hp->requestBattery(); } catch (std::exception &exc) {}
+        try { SHCOperationScope operation("requestAmbientState"); ambientRead = hp->requestAmbientState(); }
+        catch (std::exception &exc) { os_log_error(OS_LOG_DEFAULT, "SonyBridge: ambient poll failed: %{public}s", exc.what()); }
+        if (self->_sessionGeneration.load() != generation) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+            return;
+        }
+        // Retry missing readings promptly, then poll at the normal interval. requestBattery chooses
+        // the protocol-specific command, including the safe v1 battery inquiry.
+        if (!hp->hasBattery() || self->_dynamicTick++ % kBatteryPollEveryNTicks == 0) {
+            try { SHCOperationScope operation("requestBattery"); hp->requestBattery(); } catch (std::exception &exc) {}
         }
         dispatch_async(dispatch_get_main_queue(), ^{ completion(ambientRead); });
     });
@@ -423,7 +585,7 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
         NSString *error = nil;
         BOOL ok = YES;
         try {
-            hp->setEqualizerPreset(static_cast<EQ_PRESET>((unsigned char)preset));
+            SHCOperationScope operation("setEqualizerPreset"); hp->setEqualizerPreset(static_cast<EQ_PRESET>((unsigned char)preset));
         } catch (std::exception &exc) {
             ok = NO;
             error = @(exc.what());
@@ -446,7 +608,7 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
     dispatch_async(_cmdQueue, ^{
         NSString *error = nil; BOOL ok = YES;
         try {
-            hp->setEqualizerCustom(cbass, cbands);
+            SHCOperationScope operation("setEqualizerCustom"); hp->setEqualizerCustom(cbass, cbands);
         } catch (std::exception &exc) { ok = NO; error = @(exc.what()); }
         dispatch_async(dispatch_get_main_queue(), ^{ completion(ok, error); });
     });
@@ -461,7 +623,7 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
     dispatch_async(_cmdQueue, ^{
         NSString *error = nil; BOOL ok = YES;
         try {
-            hp->setDsee(enabled);
+            SHCOperationScope operation("setDsee"); hp->setDsee(enabled);
         } catch (std::exception &exc) { ok = NO; error = @(exc.what()); }
         dispatch_async(dispatch_get_main_queue(), ^{ completion(ok, error); });
     });
@@ -481,6 +643,7 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
         NSString *error = nil;
         BOOL ok = YES;
         try {
+            SHCOperationScope operation("applyAmbientMode");
             switch (mode) {
                 case SHCAmbientModeOff:
                     hp->setAmbientSoundControl(false);
@@ -518,7 +681,7 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
     auto hp = _hp;
     dispatch_async(_cmdQueue, ^{
         NSString *error = nil; BOOL ok = YES;
-        try { hp->setAutoPowerOff((int)index); } catch (std::exception &exc) { ok = NO; error = @(exc.what()); }
+        try { SHCOperationScope operation("setAutoPowerOff"); hp->setAutoPowerOff((int)index); } catch (std::exception &exc) { ok = NO; error = @(exc.what()); }
         dispatch_async(dispatch_get_main_queue(), ^{ completion(ok, error); });
     });
 }
@@ -528,7 +691,7 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
     auto hp = _hp;
     dispatch_async(_cmdQueue, ^{
         NSString *error = nil; BOOL ok = YES;
-        try { hp->setSpeakToChat(enabled); } catch (std::exception &exc) { ok = NO; error = @(exc.what()); }
+        try { SHCOperationScope operation("setSpeakToChat"); hp->setSpeakToChat(enabled); } catch (std::exception &exc) { ok = NO; error = @(exc.what()); }
         dispatch_async(dispatch_get_main_queue(), ^{ completion(ok, error); });
     });
 }
@@ -538,7 +701,7 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
     auto hp = _hp;
     dispatch_async(_cmdQueue, ^{
         NSString *error = nil; BOOL ok = YES;
-        try { hp->setAdaptiveVolume(enabled); } catch (std::exception &exc) { ok = NO; error = @(exc.what()); }
+        try { SHCOperationScope operation("setAdaptiveVolume"); hp->setAdaptiveVolume(enabled); } catch (std::exception &exc) { ok = NO; error = @(exc.what()); }
         dispatch_async(dispatch_get_main_queue(), ^{ completion(ok, error); });
     });
 }
@@ -548,7 +711,7 @@ static NSString *_Nullable SHCSourceSwitchError(int result) {
     auto hp = _hp;
     dispatch_async(_cmdQueue, ^{
         NSString *error = nil; BOOL ok = YES;
-        try { hp->setMultipoint(enabled); } catch (std::exception &exc) { ok = NO; error = @(exc.what()); }
+        try { SHCOperationScope operation("setMultipoint"); hp->setMultipoint(enabled); } catch (std::exception &exc) { ok = NO; error = @(exc.what()); }
         dispatch_async(dispatch_get_main_queue(), ^{ completion(ok, error); });
     });
 }

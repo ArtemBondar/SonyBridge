@@ -22,6 +22,7 @@ import SwiftUI
         // The panel can open before the window has appeared, so don't wait for it to apply the theme.
         AppTheme.stored.applyToApp()
         instance = MenuBarController()
+        HeadphonesModel.shared.startAutomaticConnection()
     }
 
     private override init() {
@@ -81,10 +82,11 @@ import SwiftUI
 
     private func updateIcon() {
         let levels = [model.batteryLeft, model.batteryRight].filter { $0 >= 0 }
-        let battery = model.hasDualBattery ? levels.min() : (model.batteryLevel >= 0 ? model.batteryLevel : nil)
+        let headline = model.batteryLevel >= 0 ? model.batteryLevel : nil
+        let battery = model.hasDualBattery ? (levels.min() ?? headline) : headline
         let text = model.connected ? battery.map { "\($0)" } ?? "–" : ""
         let button = statusItem.button
-        button?.image = Self.batteryIcon(text: model.connected ? text : "–")
+        button?.image = Self.batteryIcon(text: model.connected ? text : "–", battery: model.connected ? battery : nil)
         button?.imagePosition = .imageOnly
         button?.title = ""
         button?.appearsDisabled = !model.connected
@@ -92,7 +94,7 @@ import SwiftUI
     }
 
     // One template image keeps the battery number within a compact headphone outline.
-    private static func batteryIcon(text: String) -> NSImage {
+    private static func batteryIcon(text: String, battery: Int?) -> NSImage {
         let size = NSSize(width: 24, height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
             NSColor.black.setStroke()
@@ -100,20 +102,28 @@ import SwiftUI
             let band = NSBezierPath()
             band.lineWidth = 1.5
             band.lineCapStyle = .round
-            band.move(to: NSPoint(x: 2.5, y: 6))
-            band.line(to: NSPoint(x: 2.5, y: 8.5))
-            band.curve(to: NSPoint(x: 21.5, y: 8.5),
-                       controlPoint1: NSPoint(x: 2.5, y: 19),
-                       controlPoint2: NSPoint(x: 21.5, y: 19))
-            band.line(to: NSPoint(x: 21.5, y: 6))
+            band.appendArc(withCenter: NSPoint(x: 12, y: 8), radius: 9.5,
+                           startAngle: 0, endAngle: 180, clockwise: false)
+            NSColor.black.withAlphaComponent(battery == nil ? 1 : 0.25).setStroke()
             band.stroke()
+            if let battery = battery, battery > 0 {
+                let charge = NSBezierPath()
+                charge.lineWidth = 1.5
+                charge.lineCapStyle = .round
+                charge.appendArc(withCenter: NSPoint(x: 12, y: 8), radius: 9.5,
+                                 startAngle: 180, endAngle: 180 - CGFloat(min(battery, 100)) * 1.8,
+                                 clockwise: true)
+                NSColor.black.setStroke()
+                charge.stroke()
+            }
             NSBezierPath(roundedRect: NSRect(x: 1, y: 3, width: 3, height: 6), xRadius: 1.3, yRadius: 1.3).fill()
             NSBezierPath(roundedRect: NSRect(x: 20, y: 3, width: 3, height: 6), xRadius: 1.3, yRadius: 1.3).fill()
-            let font = NSFont.monospacedDigitSystemFont(ofSize: text.count > 2 ? 6.5 : 8, weight: .semibold)
+            let font = NSFont.monospacedDigitSystemFont(ofSize: text.count > 2 ? 7.1 : 9, weight: .semibold)
             let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
             let label = text as NSString
-            let labelSize = label.size(withAttributes: attributes)
-            label.draw(at: NSPoint(x: (size.width - labelSize.width) / 2, y: 2.5), withAttributes: attributes)
+            let bounds = label.boundingRect(with: NSSize(width: 100, height: 100),
+                                            options: [.usesDeviceMetrics], attributes: attributes)
+            label.draw(at: NSPoint(x: size.width / 2 - bounds.midX, y: 2), withAttributes: attributes)
             return true
         }
         image.isTemplate = true

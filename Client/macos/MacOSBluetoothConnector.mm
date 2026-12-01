@@ -1,4 +1,7 @@
 #include "MacOSBluetoothConnector.h"
+#import "DiagnosticLogging.h"
+
+static std::atomic<unsigned long long> nextAttemptId{0};
 
 MacOSBluetoothConnector::MacOSBluetoothConnector()
 {
@@ -14,23 +17,32 @@ MacOSBluetoothConnector::~MacOSBluetoothConnector()
 @interface AsyncCommDelegate : NSObject <IOBluetoothRFCOMMChannelDelegate> {
 @public
     MacOSBluetoothConnector* delegateCPP;
+    unsigned long long attemptId;
 }
 @end
 
 @implementation AsyncCommDelegate {
 }
 - (void)rfcommChannelClosed:(IOBluetoothRFCOMMChannel *)rfcommChannel{
+    // The connector worker can release its delegate as soon as handleChannelClosed wakes it.
+    // Keep this receiver alive through the callback, and stop new callbacks on the closed channel.
+    __attribute__((objc_precise_lifetime)) AsyncCommDelegate *keepAlive = self;
+    (void)keepAlive;
+    [rfcommChannel setDelegate:nil];
 #ifdef SHC_DEBUG_PROTOCOL
     fprintf(stderr, "[connect] rfcommChannelClosed\n");
 #endif
+    SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu RFCOMM channel closed by peer", attemptId);
     delegateCPP->handleChannelClosed();
 }
 
-#ifdef SHC_DEBUG_PROTOCOL
 - (void)rfcommChannelOpenComplete:(IOBluetoothRFCOMMChannel *)rfcommChannel status:(IOReturn)error {
-    fprintf(stderr, "[connect] rfcommChannelOpenComplete status=0x%x\n", error);
+    delegateCPP->noteOpenComplete();
+    SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu RFCOMM open completion status=0x%08x", attemptId, (unsigned)error);
+    if (error != kIOReturnSuccess) {
+        NSLog(@"SonyBridge: RFCOMM open failed with status 0x%08x", error);
+    }
 }
-#endif
 
 -(void)rfcommChannelData:(IOBluetoothRFCOMMChannel *)rfcommChannel data:(void *)dataPointer length:(size_t)dataLength
 {
@@ -62,19 +74,24 @@ int MacOSBluetoothConnector::send(char* buf, size_t length)
         std::lock_guard<std::mutex> g(channelMtx);
         channel = (__bridge IOBluetoothRFCOMMChannel*)rfcommchannel;
     }
-    if (channel == nil) throw RecoverableException("Bluetooth connection is closed", false);
-    [channel writeSync:(void*)buf length:length];
+    if (channel == nil) {
+        SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu write failed: channel closed", attemptId.load());
+        throw RecoverableException("Bluetooth connection is closed", false);
+    }
+    IOReturn result = [channel writeSync:(void*)buf length:length];
+    if (result != kIOReturnSuccess) {
+        SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu write failed status=0x%08x", attemptId.load(), (unsigned)result);
+        throw RecoverableException("Bluetooth write failed", false);
+    }
     return (int)length;
 }
 
 
 void MacOSBluetoothConnector::connectToMac(MacOSBluetoothConnector* macOSBluetoothConnector, std::promise<void> connectPromise)
 {
+    const auto attempt = macOSBluetoothConnector->attemptId.load();
     // get device
     IOBluetoothDevice *device = (__bridge IOBluetoothDevice *)macOSBluetoothConnector->rfcommDevice;
-    // create new channel
-    IOBluetoothRFCOMMChannel *channel = [[IOBluetoothRFCOMMChannel alloc] init];
-
     // try the v1 service UUID first, then fall back to the v2 (newer-generation) UUID.
     IOBluetoothSDPUUID *sppServiceUUIDV1 = [IOBluetoothSDPUUID uuidWithBytes:(void*)SERVICE_UUID_IN_BYTES length: 16];
     IOBluetoothSDPServiceRecord *sppServiceRecord = [device getServiceRecordForUUID:sppServiceUUIDV1];
@@ -93,6 +110,7 @@ void MacOSBluetoothConnector::connectToMac(MacOSBluetoothConnector* macOSBluetoo
     }
 
     if (sppServiceRecord == nil) {
+        SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu service lookup failed (V1 and V2)", attempt);
         RecoverableException exc = RecoverableException("Couldn't find the Sony service record on this device (neither protocol version) - is this a supported headset?", false);
         std::exception_ptr excPtr = std::make_exception_ptr(exc);
         connectPromise.set_exception(excPtr);
@@ -106,31 +124,44 @@ void MacOSBluetoothConnector::connectToMac(MacOSBluetoothConnector* macOSBluetoo
     fprintf(stderr, "[connect] protocolVersion=%s getRFCOMMChannelID -> 0x%x, channelID=%u\n", protocolVersion == SonyProtocolVersion::V2 ? "V2" : "V1", channelIdStatus, (unsigned)rfcommChannelID);
 #endif
     if (channelIdStatus != kIOReturnSuccess) {
+        SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu channel lookup failed status=0x%08x", attempt, (unsigned)channelIdStatus);
         RecoverableException exc = RecoverableException("Found the Sony service record, but it has no RFCOMM channel.", false);
         std::exception_ptr excPtr = std::make_exception_ptr(exc);
         connectPromise.set_exception(excPtr);
         return;
     }
     // setup delegate
-    AsyncCommDelegate* asyncCommDelegate = [[AsyncCommDelegate alloc] init];
+    // IOBluetooth does not retain its delegate. ARC may otherwise release this local after its
+    // last use in the open block, long before the worker finishes waiting for disconnection.
+    __attribute__((objc_precise_lifetime)) AsyncCommDelegate* asyncCommDelegate = [[AsyncCommDelegate alloc] init];
     asyncCommDelegate->delegateCPP = macOSBluetoothConnector;
-    // try to open channel
+    asyncCommDelegate->attemptId = attempt;
+    SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu service found protocol=%s", attempt, protocolVersion == SonyProtocolVersion::V2 ? "V2" : "V1");
+    // The async channel's callbacks need a running run loop. This worker parks below, so
+    // create and publish the channel on the main run loop before allowing it to deliver callbacks.
     macOSBluetoothConnector->running = true;
-    IOReturn openResult = [device openRFCOMMChannelAsync:&channel withChannelID:rfcommChannelID delegate:asyncCommDelegate];
+    __block IOReturn openResult = kIOReturnError;
+    __block bool closedDuringOpen = false;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        IOBluetoothRFCOMMChannel *channel = nil;
+        openResult = [device openRFCOMMChannelAsync:&channel withChannelID:rfcommChannelID delegate:asyncCommDelegate];
+        // A synchronous close callback must not be overwritten by a stale channel publication.
+        closedDuringOpen = !macOSBluetoothConnector->running;
+        if (openResult == kIOReturnSuccess && !closedDuringOpen) {
+            std::lock_guard<std::mutex> g(macOSBluetoothConnector->channelMtx);
+            macOSBluetoothConnector->rfcommchannel = (void*)CFBridgingRetain(channel);
+        }
+    });
 #ifdef SHC_DEBUG_PROTOCOL
     fprintf(stderr, "[connect] openRFCOMMChannelAsync -> 0x%x\n", openResult);
 #endif
-    if ( openResult != kIOReturnSuccess ) {
+    SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu RFCOMM open request status=0x%08x closed_during_open=%d", attempt, (unsigned)openResult, closedDuringOpen);
+    if (openResult != kIOReturnSuccess || closedDuringOpen) {
         macOSBluetoothConnector->running = false;
         RecoverableException exc = RecoverableException("Could not open the rfcomm.", false);
         std::exception_ptr excPtr = std::make_exception_ptr(exc);
         connectPromise.set_exception(excPtr);
         return;
-    }
-    // store the channel
-    {
-        std::lock_guard<std::mutex> g(macOSBluetoothConnector->channelMtx);
-        macOSBluetoothConnector->rfcommchannel = (void*)CFBridgingRetain(channel);
     }
     macOSBluetoothConnector->protocolVersion = protocolVersion;
 
@@ -139,8 +170,8 @@ void MacOSBluetoothConnector::connectToMac(MacOSBluetoothConnector* macOSBluetoo
 
     // Park until disconnect. Every delegate callback (data and channel-closed) is delivered on
     // the main thread's run loop — this thread's run loop has no sources, so there is nothing
-    // to pump here. This frame's `channel` reference keeps the RFCOMM channel alive for the
-    // whole connection; the wait returns exactly once, when a running=false setter notifies.
+    // to pump here. The retained rfcommchannel keeps the channel alive for the connection;
+    // the wait returns exactly once, when a running=false setter notifies.
     // Setters must store running=false while holding disconnectionMutex (see disconnect()),
     // or a notify landing between this predicate check and the block would be lost forever.
     std::unique_lock<std::mutex> lk(macOSBluetoothConnector->disconnectionMutex);
@@ -150,17 +181,25 @@ void MacOSBluetoothConnector::connectToMac(MacOSBluetoothConnector* macOSBluetoo
     lk.unlock();
 }
 void MacOSBluetoothConnector::connect(const std::string& addrStr){
+    std::lock_guard<std::mutex> lifecycleGuard(lifecycleMtx);
     // Reconnects must reap the previous worker first. Assigning over a joinable std::thread terminates.
     if (uthread.joinable()) {
-        disconnect();
+        disconnectLocked();
     }
+    const auto attempt = ++nextAttemptId;
+    attemptId = attempt;
+    readTimeoutLogged = false;
+    openCompletionObserved = false;
+    const auto started = std::chrono::steady_clock::now();
+    SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu connection started", attempt);
     // convert mac address to nsstring
     NSString *addressNSString = [NSString stringWithCString:addrStr.c_str() encoding:[NSString defaultCStringEncoding]];
     // get device based on mac address
     IOBluetoothDevice *device = [IOBluetoothDevice deviceWithAddressString:addressNSString];
     // if device is not connected
     if (![device isConnected]) {
-        [device openConnection];
+        IOReturn status = [device openConnection];
+        SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu base connection request status=0x%08x", attempt, (unsigned)status);
     }
     std::promise<void> connectPromise;
     std::future<void> connectFuture = connectPromise.get_future();
@@ -173,7 +212,9 @@ void MacOSBluetoothConnector::connect(const std::string& addrStr){
     // worker before propagating the exception so destruction cannot encounter a joinable thread.
     try {
         connectFuture.get();
+        SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu setup submitted elapsed_ms=%lld", attempt, (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
     } catch (...) {
+        SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu setup failed elapsed_ms=%lld", attempt, (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
         // running=false must be stored under disconnectionMutex: connectToMac's untimed wait
         // would otherwise miss a notify racing its predicate check and never wake.
         {
@@ -216,9 +257,13 @@ int MacOSBluetoothConnector::recv(char* buf, size_t length)
     bool gotData = receiveDataConditionVariable.wait_for(g, std::chrono::milliseconds(2500),
         [this]{ return !receivedBytes.empty() || !running; });
     if (!running && receivedBytes.empty()) {
+        SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu read failed: connection closed", attemptId.load());
         throw RecoverableException("Bluetooth connection closed", false);
     }
     if (!gotData || receivedBytes.empty()) {
+        if (SHCDiagnosticsEnabled() && !readTimeoutLogged.exchange(true)) {
+            SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu first read timeout after 2500 ms (additional timeouts suppressed)", attemptId.load());
+        }
         throw RecoverableException("recv timed out", false);
     }
 
@@ -271,6 +316,16 @@ std::vector<BluetoothDevice> MacOSBluetoothConnector::getConnectedDevices()
 
 void MacOSBluetoothConnector::disconnect() noexcept
 {
+    std::lock_guard<std::mutex> lifecycleGuard(lifecycleMtx);
+    disconnectLocked();
+}
+
+void MacOSBluetoothConnector::disconnectLocked() noexcept
+{
+    bool active = running || uthread.joinable();
+    if (active) {
+        SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu disconnect cleanup started", attemptId.load());
+    }
     // running=false must be stored under disconnectionMutex: connectToMac's untimed wait
     // would otherwise miss a notify racing its predicate check and never wake.
     {
@@ -294,6 +349,7 @@ void MacOSBluetoothConnector::disconnect() noexcept
     std::lock_guard<std::mutex> g(receiveDataMutex);
     receivedBytes.clear();
     receivedBytesTotal = 0;
+    if (active) SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu disconnect cleanup completed", attemptId.load());
 }
 void MacOSBluetoothConnector::closeConnection() {
     // Only one close path owns the channel pointer. A remote-close callback clears it first.
@@ -334,4 +390,14 @@ bool MacOSBluetoothConnector::isConnected() noexcept
     std::lock_guard<std::mutex> g(channelMtx);
     IOBluetoothRFCOMMChannel *chan = (__bridge IOBluetoothRFCOMMChannel*)rfcommchannel;
     return chan != nil && chan.isOpen;
+}
+
+void MacOSBluetoothConnector::noteOpenComplete() noexcept { openCompletionObserved = true; }
+
+void MacOSBluetoothConnector::reportOpenTimeout() noexcept {
+    SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu channel-open timeout callback_observed=%d", attemptId.load(), openCompletionObserved.load());
+}
+
+void MacOSBluetoothConnector::reportProtocolFailure(const char* operation, const char* phase, const char* category, long long elapsedMs) noexcept {
+    SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu operation=%s phase=%s failure=%s elapsed_ms=%lld", attemptId.load(), operation, phase, category, elapsedMs);
 }

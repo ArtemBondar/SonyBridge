@@ -25,11 +25,13 @@ typedef NS_ENUM(NSInteger, SHCAmbientMode) {
 @end
 
 @interface HeadphonesBridge : NSObject
++ (BOOL)extendedDiagnosticsEnabled;
 
 @property (nonatomic, readonly) BOOL connected;
 @property (nonatomic, copy, readonly, nullable) NSString *deviceName;
 @property (nonatomic, copy, readonly, nullable) NSString *deviceMac;
 @property (nonatomic, copy, readonly, nullable) NSString *protocolVersionString; // "v1" / "v2"
+@property (nonatomic, copy, nullable) void (^deviceConnectedHandler)(NSString *address);
 
 // Only meaningful while connected.
 @property (nonatomic, readonly) BOOL supportsVpt;        // v1 protocol devices only
@@ -82,6 +84,10 @@ typedef NS_ENUM(NSInteger, SHCAmbientMode) {
 // Runs the native Bluetooth device picker (modal, main thread) and connects to the chosen device.
 // completion is called on the main thread.
 - (void)scanAndConnectWithCompletion:(void (^)(BOOL ok, NSString * _Nullable error))completion;
+
+// Attempts a known or already-connected Sony device without showing a picker.
+- (void)autoConnectWithCompletion:(void (^)(BOOL ok, NSString * _Nullable error))completion;
+- (void)autoConnectToAddress:(NSString *)address completion:(void (^)(BOOL ok, NSString * _Nullable error))completion;
 
 - (void)disconnect;
 

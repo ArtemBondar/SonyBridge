@@ -1,4 +1,19 @@
 #include "BluetoothWrapper.h"
+#include <chrono>
+#include <cstring>
+
+static const char* failureCategory(const std::exception& exc) {
+    const char* what = exc.what();
+    if (std::strcmp(what, "recv timed out") == 0) return "timeout";
+    if (std::strcmp(what, "Bluetooth connection closed") == 0 || std::strcmp(what, "Bluetooth connection is closed") == 0 || std::strcmp(what, "Bluetooth connection closed while reading a frame") == 0) return "closed";
+    if (std::strcmp(what, "Bluetooth write failed") == 0) return "write_failed";
+    if (std::strcmp(what, "No acknowledgment received from device") == 0 || std::strcmp(what, "No matching response received from device") == 0) return "frame_limit";
+    return "protocol_error";
+}
+
+static long long elapsedMs(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+}
 
 // How many frames one transaction will read before giving up. The device interleaves ACKs and
 // unsolicited notifications with the reply we're after, so a handful of unrelated frames is normal;
@@ -31,13 +46,19 @@ BluetoothWrapper& BluetoothWrapper::operator=(BluetoothWrapper&& other) noexcept
 
 int BluetoothWrapper::sendCommand(const std::vector<char>& bytes, DATA_TYPE dataType)
 {
-	std::lock_guard guard(this->_connectorMtx);
-	auto data = CommandSerializer::packageDataForBt(bytes, dataType, this->_seqNumber++);
-	auto bytesSent = this->_connector->send(data.data(), data.size());
-
-	this->_waitForAck();
-
-	return bytesSent;
+    std::lock_guard guard(this->_connectorMtx);
+    auto started = std::chrono::steady_clock::now();
+    const char* phase = "send";
+    try {
+        auto data = CommandSerializer::packageDataForBt(bytes, dataType, this->_seqNumber);
+        auto bytesSent = this->_connector->send(data.data(), data.size());
+        phase = "await_ack";
+        this->_waitForAck();
+        return bytesSent;
+    } catch (const std::exception& exc) {
+        this->_connector->reportProtocolFailure(shcProtocolOperation, phase, failureCategory(exc), elapsedMs(started));
+        throw;
+    }
 }
 
 bool BluetoothWrapper::isConnected() noexcept
@@ -53,11 +74,9 @@ void BluetoothWrapper::connect(const std::string& addr)
 
 void BluetoothWrapper::disconnect() noexcept
 {
-#if defined(_WIN32)
-	// Close the link BEFORE taking the lock. A worker thread can hold _connectorMtx while blocked in
-	// recv(), and closing the socket is exactly what wakes it up - taking the lock first deadlocks the
-	// UI thread until the recv timeout expires, and hangs the app on exit. The Windows connector's
-	// disconnect() is safe to call concurrently with an in-flight recv().
+	// Close the link before waiting for a command holding _connectorMtx. Both platform connectors
+	// wake an in-flight recv() on disconnect, so cleanup need not wait for the read timeout.
+#if defined(_WIN32) || defined(__APPLE__)
 	this->_connector->disconnect();
 	std::lock_guard guard(this->_connectorMtx);
 	this->_seqNumber = 0;
@@ -82,29 +101,34 @@ SonyProtocolVersion BluetoothWrapper::getProtocolVersion() noexcept
 }
 
 Buffer BluetoothWrapper::sendCommandAndReadResponse(const std::vector<char>& bytes, unsigned char retCommandId, int retSubType,
-	DATA_TYPE dataType)
+    DATA_TYPE dataType)
 {
-	std::lock_guard guard(this->_connectorMtx);
-	auto data = CommandSerializer::packageDataForBt(bytes, dataType, this->_seqNumber++);
-	this->_connector->send(data.data(), data.size());
-
-	// The device replies with an ACK and then the RET frame; unrelated notifications may interleave.
-	for (int i = 0; i < MAX_FRAMES_PER_TRANSACTION; i++)
-	{
-		auto msg = this->_readMessage();
-		if (msg.dataType == DATA_TYPE::ACK)
-		{
-			this->_seqNumber = msg.seqNumber;
-			continue;
-		}
-		if (msg.dataType == dataType && !msg.payload.empty()
-			&& (unsigned char)msg.payload[0] == retCommandId
-			&& (retSubType < 0 || (msg.payload.size() >= 2 && (unsigned char)msg.payload[1] == retSubType)))
-		{
-			return msg.payload;
-		}
-	}
-	throw RecoverableException("No matching response received from device", true);
+    std::lock_guard guard(this->_connectorMtx);
+    auto started = std::chrono::steady_clock::now();
+    const char* phase = "send";
+    try {
+        auto data = CommandSerializer::packageDataForBt(bytes, dataType, this->_seqNumber);
+        this->_connector->send(data.data(), data.size());
+        // An inquiry can produce a response even without a preceding ACK. Record only what was observed.
+        phase = "await_reply_ack_not_observed";
+        for (int i = 0; i < MAX_FRAMES_PER_TRANSACTION; i++) {
+            auto msg = this->_readMessage();
+            if (msg.dataType == DATA_TYPE::ACK) {
+                this->_seqNumber = msg.seqNumber;
+                phase = "await_response_ack_observed";
+                continue;
+            }
+            if (msg.dataType == dataType && !msg.payload.empty()
+                && (unsigned char)msg.payload[0] == retCommandId
+                && (retSubType < 0 || (msg.payload.size() >= 2 && (unsigned char)msg.payload[1] == retSubType))) {
+                return msg.payload;
+            }
+        }
+        throw RecoverableException("No matching response received from device", true);
+    } catch (const std::exception& exc) {
+        this->_connector->reportProtocolFailure(shcProtocolOperation, phase, failureCategory(exc), elapsedMs(started));
+        throw;
+    }
 }
 
 void BluetoothWrapper::_waitForAck()

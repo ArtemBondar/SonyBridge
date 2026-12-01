@@ -110,6 +110,8 @@ public:
 		if (message.dataType != DATA_TYPE::DATA_MDR) return static_cast<int>(length);
 
 		sentPayloads.push_back(message.payload);
+		sentSequences.push_back(message.seqNumber);
+		if (dropResponses) return static_cast<int>(length);
 		queue({}, DATA_TYPE::ACK, 1 - message.seqNumber);
 		auto response = reply ? reply(message.payload) : Buffer{};
 		if (!response.empty()) queue(response, DATA_TYPE::DATA_MDR, 0);
@@ -133,6 +135,8 @@ public:
 	SonyProtocolVersion getProtocolVersion() noexcept override { return SonyProtocolVersion::V2; }
 
 	std::vector<Buffer> sentPayloads;
+	std::vector<unsigned char> sentSequences;
+	bool dropResponses = false;
 	std::function<Buffer(const Buffer&)> reply;
 
 	bool sent(const Buffer& payload) const
@@ -176,8 +180,75 @@ void expectRecoverable(Fn&& fn, const char* message)
 }
 }
 
+class DiagnosticConnector final : public IBluetoothConnector {
+public:
+    enum class Mode { SendFailure, Timeout, AckThenTimeout };
+    explicit DiagnosticConnector(Mode mode) : mode(mode) {}
+    int send(char*, size_t size) override {
+        if (mode == Mode::SendFailure) throw RecoverableException("Bluetooth write failed", false);
+        return (int)size;
+    }
+    int recv(char* buf, size_t) override {
+        if (mode == Mode::AckThenTimeout && !ackSent) {
+            ackSent = true;
+            auto ack = CommandSerializer::packageDataForBt({}, DATA_TYPE::ACK, 0);
+            std::memcpy(buf, ack.data(), ack.size());
+            return (int)ack.size();
+        }
+        throw RecoverableException("recv timed out", false);
+    }
+    void connect(const std::string&) override {}
+    void disconnect() noexcept override {}
+    bool isConnected() noexcept override { return true; }
+    std::vector<BluetoothDevice> getConnectedDevices() override { return {}; }
+    SonyProtocolVersion getProtocolVersion() noexcept override { return SonyProtocolVersion::V1; }
+    void reportProtocolFailure(const char* op, const char* stage, const char* reason, long long duration) noexcept override {
+        operation = op; phase = stage; category = reason; elapsed = duration;
+    }
+    Mode mode; bool ackSent = false;
+    std::string operation, phase, category; long long elapsed = -1;
+};
+
+static void testProtocolDiagnostics() {
+    for (auto mode : {DiagnosticConnector::Mode::SendFailure, DiagnosticConnector::Mode::Timeout, DiagnosticConnector::Mode::AckThenTimeout}) {
+        auto fake = std::make_unique<DiagnosticConnector>(mode);
+        auto* observed = fake.get();
+        BluetoothWrapper wrapper(std::move(fake));
+        SHCOperationScope scope("battery_read");
+        try { wrapper.sendCommandAndReadResponse({1}, 2); } catch (const std::exception&) {}
+        require(observed->operation == "battery_read" && observed->elapsed >= 0, "diagnostic operation or elapsed time missing");
+        const char* expected = mode == DiagnosticConnector::Mode::SendFailure ? "send" :
+            mode == DiagnosticConnector::Mode::Timeout ? "await_reply_ack_not_observed" : "await_response_ack_observed";
+        require(observed->phase == expected, "incorrect diagnostic inquiry phase");
+        require(observed->category == (mode == DiagnosticConnector::Mode::SendFailure ? "write_failed" : "timeout"), "incorrect diagnostic category");
+    }
+    auto fake = std::make_unique<DiagnosticConnector>(DiagnosticConnector::Mode::Timeout);
+    auto* observed = fake.get();
+    BluetoothWrapper wrapper(std::move(fake));
+    try { wrapper.sendCommand({1}); } catch (const std::exception&) {}
+    require(observed->phase == "await_ack" && observed->category == "timeout", "ACK timeout not identified");
+}
+
 int main()
 {
+    testProtocolDiagnostics();
+	// A lost ACK must not advance the sequence past the protocol's one-bit domain.
+	auto flakyConnector = std::make_unique<FakeV2Connector>();
+	auto* flaky = flakyConnector.get();
+	BluetoothWrapper flakyConnection(std::move(flakyConnector));
+	flaky->dropResponses = true;
+	for (int attempt = 0; attempt < 3; ++attempt) {
+		try { flakyConnection.sendCommand(bytes({ 0x00, 0x00 })); }
+		catch (const std::exception&) {}
+	}
+	require(flaky->sentSequences == std::vector<unsigned char>({ 0, 0, 0 }),
+		"missing ACK advanced the packet sequence");
+	flaky->dropResponses = false;
+	flakyConnection.sendCommand(bytes({ 0x00, 0x00 }));
+	flakyConnection.sendCommand(bytes({ 0x00, 0x00 }));
+	require(flaky->sentSequences[3] == 0 && flaky->sentSequences[4] == 1,
+		"packet sequence did not recover after a timeout");
+
 	auto fake = std::make_unique<FakeV1Connector>();
 	auto* observed = fake.get();
 	BluetoothWrapper bluetooth(std::move(fake));
@@ -360,6 +431,47 @@ int main()
 	zeros.setChanges();
 	require(!zeros.requestAmbientState(), "invalid ambient response was reported as successful");
 	require(zeros.getAmbientSoundControl() && zeros.getAsmLevel() == 7, "a zeroed 67 17 reply overwrote the state");
+
+	// A known working earbud battery subtype should be tried first, but stale hints must fall back.
+	auto fakeBattery = std::make_unique<FakeV2Connector>();
+	auto* observedBattery = fakeBattery.get();
+	observedBattery->reply = [](const Buffer& request) -> Buffer {
+		if (request == bytes({ 0x22, 0x01 })) return bytes({ 0x23, 0x01, 80, 0, 70, 0 });
+		return {};
+	};
+	BluetoothWrapper batteryConnection(std::move(fakeBattery));
+	Headphones earbuds(batteryConnection);
+	earbuds.setDeviceName("WF-C700N");
+	earbuds.setPreferredDualBatterySubtype(V2Command::BATTERY_SUB_DUAL2);
+	earbuds.requestBattery();
+	require(observedBattery->sentPayloads.front() == bytes({ 0x22, 0x01 }), "cached battery subtype was not tried first");
+	require(earbuds.getBatteryLeft() == 80 && earbuds.getBatteryRight() == 70, "cached battery response was not read");
+	observedBattery->sentPayloads.clear();
+	observedBattery->reply = [](const Buffer& request) -> Buffer {
+		if (request == bytes({ 0x22, 0x09 })) return bytes({ 0x23, 0x09, 65, 0, 60, 0 });
+		return {};
+	};
+	earbuds.requestBattery();
+	require(observedBattery->sent(bytes({ 0x22, 0x09 })) && earbuds.getBatteryRight() == 60,
+		"stale cached battery subtype did not fall back");
+	require(earbuds.preferredDualBatterySubtype() == V2Command::BATTERY_SUB_DUAL, "successful fallback was not remembered");
+
+	// WH-1000XM5 uses the seven-byte v2 NC/ambient control layout.
+	auto fakeXm5 = std::make_unique<FakeV2Connector>();
+	auto* observedXm5 = fakeXm5.get();
+	BluetoothWrapper xm5Connection(std::move(fakeXm5));
+	Headphones xm5(xm5Connection);
+	xm5.setDeviceName("WH-1000XM5");
+	xm5.setAmbientSoundControl(true);
+	xm5.setAsmLevel(10);
+	xm5.setFocusOnVoice(false);
+	xm5.setChanges();
+	require(observedXm5->sent(bytes({ 0x68, 0x17, 0x01, 0x01, 0x01, 0x00, 0x0a })),
+		"XM5 ambient command has incorrect fields");
+	xm5.setAsmLevel(0);
+	xm5.setChanges();
+	require(observedXm5->sent(bytes({ 0x68, 0x17, 0x01, 0x01, 0x00, 0x00, 0x01 })),
+		"XM5 noise-cancelling command has incorrect fields");
 
 	// Malformed inbound frames on the untrusted parser path must throw the recoverable type.
 	// 61 (0x3D) is the escape sentry; a lone one at buffer end and one followed by a

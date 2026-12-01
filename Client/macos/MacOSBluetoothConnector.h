@@ -23,6 +23,9 @@ public:
     virtual bool isConnected() noexcept;
     virtual void closeConnection();
     virtual SonyProtocolVersion getProtocolVersion() noexcept;
+    void reportProtocolFailure(const char* operation, const char* phase, const char* category, long long elapsedMs) noexcept override;
+    void noteOpenComplete() noexcept;
+    void reportOpenTimeout() noexcept override;
 
     // Called by the Objective-C RFCOMM delegate when the peer closes the channel. Delegate callbacks
     // are delivered on the main thread's run loop (the connector thread never pumps one), so this
@@ -51,6 +54,9 @@ public:
     SonyProtocolVersion protocolVersion = SonyProtocolVersion::V1;
 
 private:
+    // Serializes thread creation, shutdown, and joining when connect and disconnect overlap.
+    std::mutex lifecycleMtx;
+    void disconnectLocked() noexcept;
     void *rfcommDevice = nullptr;
     // Owning (+1, CFBridgingRetain) reference to the open IOBluetoothRFCOMMChannel, or null. Guarded by
     // channelMtx: readers take their own strong reference under the lock, so a remote close on the main
@@ -58,6 +64,9 @@ private:
     void *rfcommchannel = nullptr;
     std::mutex channelMtx;
     std::thread uthread;
+    std::atomic<unsigned long long> attemptId{0};
+    std::atomic<bool> readTimeoutLogged{false};
+    std::atomic<bool> openCompletionObserved{false};
     //Total bytes across receivedBytes; guarded by receiveDataMutex.
     size_t receivedBytesTotal = 0;
 };
