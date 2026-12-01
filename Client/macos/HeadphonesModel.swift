@@ -124,6 +124,7 @@ final class HeadphonesModel: ObservableObject {
         bridge.deviceConnectedHandler = { [weak self] address in
             guard let self = self, !self.automaticConnectionPaused else { return }
             if self.connecting {
+                if HeadphonesBridge.extendedDiagnosticsEnabled() { NSLog("SonyBridge: automatic retry queued: Bluetooth notification during connection") }
                 self.pendingAutomaticConnection = true
                 self.pendingAutomaticAddress = address
             } else {
@@ -131,7 +132,11 @@ final class HeadphonesModel: ObservableObject {
             }
         }
         let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
-            self?.connect(automatically: true)
+            guard let self = self else { return }
+            if !self.connected && !self.connecting && !self.automaticConnectionPaused && HeadphonesBridge.extendedDiagnosticsEnabled() {
+                NSLog("SonyBridge: automatic retry: 10-second connection timer fired")
+            }
+            self.connect(automatically: true)
         }
         RunLoop.main.add(timer, forMode: .common)
         autoConnectTimer = timer
@@ -158,6 +163,7 @@ final class HeadphonesModel: ObservableObject {
                     self.errorMessage = error
                 }
                 if !ok && self.pendingAutomaticConnection {
+                    if HeadphonesBridge.extendedDiagnosticsEnabled() { NSLog("SonyBridge: automatic retry starting immediately: queued Bluetooth notification after failed attempt") }
                     self.pendingAutomaticConnection = false
                     let address = self.pendingAutomaticAddress
                     self.pendingAutomaticAddress = nil
@@ -416,6 +422,7 @@ final class HeadphonesModel: ObservableObject {
                 self.stopDynamicPolling()
                 // Release the dead session too, so a reconnect starts clean and the device list doesn't
                 // linger with Fix/Switch enabled.
+                if HeadphonesBridge.extendedDiagnosticsEnabled() { NSLog("SonyBridge: link loss detected; cleaning up; automatic retry follows timer or Bluetooth notification") }
                 self.bridge.disconnect()
                 self.syncMultipointFromBridge()
             }

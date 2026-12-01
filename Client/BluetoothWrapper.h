@@ -9,6 +9,16 @@
 #include <mutex>
 
 
+// Labels the high-level action on the calling thread, including internally caught probes.
+inline thread_local const char* shcProtocolOperation = "unspecified";
+class SHCOperationScope {
+public:
+    explicit SHCOperationScope(const char* operation) : previous(shcProtocolOperation) { shcProtocolOperation = operation; }
+    ~SHCOperationScope() { shcProtocolOperation = previous; }
+private:
+    const char* previous;
+};
+
 //Thread-safety: This class is thread-safe.
 class BluetoothWrapper
 {
@@ -32,6 +42,7 @@ public:
 		DATA_TYPE dataType = DATA_TYPE::DATA_MDR);
 
 	bool isConnected() noexcept;
+	void reportOpenTimeout() noexcept { _connector->reportOpenTimeout(); }
 	//Try to connect to the headphones
 	void connect(const std::string& addr);
 	void disconnect() noexcept;

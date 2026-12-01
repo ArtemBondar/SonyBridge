@@ -37,6 +37,7 @@ MacOSBluetoothConnector::~MacOSBluetoothConnector()
 }
 
 - (void)rfcommChannelOpenComplete:(IOBluetoothRFCOMMChannel *)rfcommChannel status:(IOReturn)error {
+    delegateCPP->noteOpenComplete();
     SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu RFCOMM open completion status=0x%08x", attemptId, (unsigned)error);
     if (error != kIOReturnSuccess) {
         NSLog(@"SonyBridge: RFCOMM open failed with status 0x%08x", error);
@@ -188,6 +189,7 @@ void MacOSBluetoothConnector::connect(const std::string& addrStr){
     const auto attempt = ++nextAttemptId;
     attemptId = attempt;
     readTimeoutLogged = false;
+    openCompletionObserved = false;
     const auto started = std::chrono::steady_clock::now();
     SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu connection started", attempt);
     // convert mac address to nsstring
@@ -320,7 +322,8 @@ void MacOSBluetoothConnector::disconnect() noexcept
 
 void MacOSBluetoothConnector::disconnectLocked() noexcept
 {
-    if (running || uthread.joinable()) {
+    bool active = running || uthread.joinable();
+    if (active) {
         SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu disconnect cleanup started", attemptId.load());
     }
     // running=false must be stored under disconnectionMutex: connectToMac's untimed wait
@@ -346,6 +349,7 @@ void MacOSBluetoothConnector::disconnectLocked() noexcept
     std::lock_guard<std::mutex> g(receiveDataMutex);
     receivedBytes.clear();
     receivedBytesTotal = 0;
+    if (active) SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu disconnect cleanup completed", attemptId.load());
 }
 void MacOSBluetoothConnector::closeConnection() {
     // Only one close path owns the channel pointer. A remote-close callback clears it first.
@@ -386,4 +390,14 @@ bool MacOSBluetoothConnector::isConnected() noexcept
     std::lock_guard<std::mutex> g(channelMtx);
     IOBluetoothRFCOMMChannel *chan = (__bridge IOBluetoothRFCOMMChannel*)rfcommchannel;
     return chan != nil && chan.isOpen;
+}
+
+void MacOSBluetoothConnector::noteOpenComplete() noexcept { openCompletionObserved = true; }
+
+void MacOSBluetoothConnector::reportOpenTimeout() noexcept {
+    SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu channel-open timeout callback_observed=%d", attemptId.load(), openCompletionObserved.load());
+}
+
+void MacOSBluetoothConnector::reportProtocolFailure(const char* operation, const char* phase, const char* category, long long elapsedMs) noexcept {
+    SHC_DIAGNOSTIC(@"SonyBridge: attempt=%llu operation=%s phase=%s failure=%s elapsed_ms=%lld", attemptId.load(), operation, phase, category, elapsedMs);
 }

@@ -52,6 +52,10 @@ public:
 	//getConnectedDevices can block.
 	virtual std::vector<BluetoothDevice> getConnectedDevices() = 0;
 
+	// Optional platform diagnostics; arguments are fixed categories, never device data.
+	virtual void reportProtocolFailure(const char*, const char*, const char*, long long) noexcept {}
+	virtual void reportOpenTimeout() noexcept {}
+
 	//Only valid after a successful connect(). Reflects which service UUID (SONY_UUID vs SONY_UUID_V2) was used.
 	virtual SonyProtocolVersion getProtocolVersion() noexcept = 0;
 };

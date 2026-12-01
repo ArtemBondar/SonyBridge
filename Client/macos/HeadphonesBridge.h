@@ -25,6 +25,7 @@ typedef NS_ENUM(NSInteger, SHCAmbientMode) {
 @end
 
 @interface HeadphonesBridge : NSObject
++ (BOOL)extendedDiagnosticsEnabled;
 
 @property (nonatomic, readonly) BOOL connected;
 @property (nonatomic, copy, readonly, nullable) NSString *deviceName;

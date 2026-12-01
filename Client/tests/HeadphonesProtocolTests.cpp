@@ -180,8 +180,58 @@ void expectRecoverable(Fn&& fn, const char* message)
 }
 }
 
+class DiagnosticConnector final : public IBluetoothConnector {
+public:
+    enum class Mode { SendFailure, Timeout, AckThenTimeout };
+    explicit DiagnosticConnector(Mode mode) : mode(mode) {}
+    int send(char*, size_t size) override {
+        if (mode == Mode::SendFailure) throw RecoverableException("Bluetooth write failed", false);
+        return (int)size;
+    }
+    int recv(char* buf, size_t) override {
+        if (mode == Mode::AckThenTimeout && !ackSent) {
+            ackSent = true;
+            auto ack = CommandSerializer::packageDataForBt({}, DATA_TYPE::ACK, 0);
+            std::memcpy(buf, ack.data(), ack.size());
+            return (int)ack.size();
+        }
+        throw RecoverableException("recv timed out", false);
+    }
+    void connect(const std::string&) override {}
+    void disconnect() noexcept override {}
+    bool isConnected() noexcept override { return true; }
+    std::vector<BluetoothDevice> getConnectedDevices() override { return {}; }
+    SonyProtocolVersion getProtocolVersion() noexcept override { return SonyProtocolVersion::V1; }
+    void reportProtocolFailure(const char* op, const char* stage, const char* reason, long long duration) noexcept override {
+        operation = op; phase = stage; category = reason; elapsed = duration;
+    }
+    Mode mode; bool ackSent = false;
+    std::string operation, phase, category; long long elapsed = -1;
+};
+
+static void testProtocolDiagnostics() {
+    for (auto mode : {DiagnosticConnector::Mode::SendFailure, DiagnosticConnector::Mode::Timeout, DiagnosticConnector::Mode::AckThenTimeout}) {
+        auto fake = std::make_unique<DiagnosticConnector>(mode);
+        auto* observed = fake.get();
+        BluetoothWrapper wrapper(std::move(fake));
+        SHCOperationScope scope("battery_read");
+        try { wrapper.sendCommandAndReadResponse({1}, 2); } catch (const std::exception&) {}
+        require(observed->operation == "battery_read" && observed->elapsed >= 0, "diagnostic operation or elapsed time missing");
+        const char* expected = mode == DiagnosticConnector::Mode::SendFailure ? "send" :
+            mode == DiagnosticConnector::Mode::Timeout ? "await_reply_ack_not_observed" : "await_response_ack_observed";
+        require(observed->phase == expected, "incorrect diagnostic inquiry phase");
+        require(observed->category == (mode == DiagnosticConnector::Mode::SendFailure ? "write_failed" : "timeout"), "incorrect diagnostic category");
+    }
+    auto fake = std::make_unique<DiagnosticConnector>(DiagnosticConnector::Mode::Timeout);
+    auto* observed = fake.get();
+    BluetoothWrapper wrapper(std::move(fake));
+    try { wrapper.sendCommand({1}); } catch (const std::exception&) {}
+    require(observed->phase == "await_ack" && observed->category == "timeout", "ACK timeout not identified");
+}
+
 int main()
 {
+    testProtocolDiagnostics();
 	// A lost ACK must not advance the sequence past the protocol's one-bit domain.
 	auto flakyConnector = std::make_unique<FakeV2Connector>();
 	auto* flaky = flakyConnector.get();
